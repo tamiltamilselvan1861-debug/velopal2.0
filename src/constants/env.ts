@@ -13,9 +13,15 @@ export function isMissingOrPlaceholder(val: string): boolean {
   const upper = val.trim().toUpperCase();
   return (
     upper.includes('PLACEHOLDER') ||
-    upper.includes('MY_') ||
+    upper.startsWith('MY_') ||
+    upper.includes('_MY_') ||
+    upper === 'MY_UPI_ID' ||
     upper === 'ADMIN@EXAMPLE.COM' ||
     upper === 'YOURUPI@OKAXIS' ||
+    upper === 'YOUR_UPI@OKAXIS' ||
+    upper === 'YOUR_UPI_ID' ||
+    upper === 'NAME@BANK' ||
+    upper === 'MERCHANT@UPI' ||
     upper === 'DEMO@UPI' ||
     upper === 'EXAMPLE@UPI' ||
     upper === 'TEST@UPI'
@@ -45,6 +51,22 @@ export const FIREBASE_CONFIG = {
   messagingSenderId: !isMissingOrPlaceholder(envFirebaseMessagingSenderId) ? envFirebaseMessagingSenderId : firebaseAppletConfig.messagingSenderId,
   appId: !isMissingOrPlaceholder(envFirebaseAppId) ? envFirebaseAppId : firebaseAppletConfig.appId,
   firestoreDatabaseId: firebaseAppletConfig.firestoreDatabaseId,
+};
+
+const envJarvisApiKey = readClean('VITE_JARVIS_API_KEY');
+const envJarvisAuthDomain = readClean('VITE_JARVIS_AUTH_DOMAIN');
+const envJarvisProjectId = readClean('VITE_JARVIS_PROJECT_ID');
+const envJarvisStorageBucket = readClean('VITE_JARVIS_STORAGE_BUCKET');
+const envJarvisSenderId = readClean('VITE_JARVIS_MESSAGING_SENDER_ID');
+const envJarvisAppId = readClean('VITE_JARVIS_APP_ID');
+
+export const JARVIS_FIREBASE_CONFIG = {
+  apiKey: !isMissingOrPlaceholder(envJarvisApiKey) ? envJarvisApiKey : '',
+  authDomain: !isMissingOrPlaceholder(envJarvisAuthDomain) ? envJarvisAuthDomain : 'jarvis-63964.firebaseapp.com',
+  projectId: !isMissingOrPlaceholder(envJarvisProjectId) ? envJarvisProjectId : 'jarvis-63964',
+  storageBucket: !isMissingOrPlaceholder(envJarvisStorageBucket) ? envJarvisStorageBucket : 'jarvis-63964.firebasestorage.app',
+  messagingSenderId: !isMissingOrPlaceholder(envJarvisSenderId) ? envJarvisSenderId : '',
+  appId: !isMissingOrPlaceholder(envJarvisAppId) ? envJarvisAppId : '',
 };
 
 export const ENV_CONFIG = {

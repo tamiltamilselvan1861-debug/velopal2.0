@@ -252,9 +252,10 @@ export const HoldToConfirm: React.FC<{
 /* 3. SlideToConfirm (Green draggable puck + keyboard accessible alternative) */
 export const SlideToConfirm: React.FC<{
   label: string;
+  activeLabel?: string;
   onConfirm: () => void;
   disabled?: boolean;
-}> = ({ label, onConfirm, disabled = false }) => {
+}> = ({ label, activeLabel = 'Opening your UPI app…', onConfirm, disabled = false }) => {
   const trackRef = useRef<HTMLDivElement>(null);
   const [maxDrag, setMaxDrag] = useState(220);
   const [confirmed, setConfirmed] = useState(false);
@@ -263,13 +264,21 @@ export const SlideToConfirm: React.FC<{
 
   useEffect(() => {
     const updateWidth = () => {
-      if (trackRef.current) {
+      if (trackRef.current && trackRef.current.clientWidth > 0) {
         setMaxDrag(Math.max(100, trackRef.current.clientWidth - 56));
       }
     };
     updateWidth();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && trackRef.current) {
+      ro = new ResizeObserver(updateWidth);
+      ro.observe(trackRef.current);
+    }
     window.addEventListener('resize', updateWidth);
-    return () => window.removeEventListener('resize', updateWidth);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', updateWidth);
+    };
   }, []);
 
   const handleDragEnd = () => {
@@ -302,7 +311,7 @@ export const SlideToConfirm: React.FC<{
           style={{ width: confirmed ? '100%' : trailWidth }}
         />
         <span className="relative z-10 text-xs sm:text-sm font-bold text-slate-900 dark:text-white pointer-events-none pl-8">
-          {confirmed ? 'Opening your UPI app…' : label}
+          {confirmed ? activeLabel : label}
         </span>
 
         {/* Draggable puck */}

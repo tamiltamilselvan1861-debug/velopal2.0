@@ -14,11 +14,41 @@ export type BookingStatus =
   | 'cancelled'
   | 'disputed';
 
-export type PaymentStatus = 'pending_verification' | 'approved' | 'rejected';
-export type RefundStatus = 'requested' | 'approved' | 'refunded' | 'rejected';
+export type PaymentStatus = 'pending_verification' | 'approved' | 'rejected' | 'refund_processing' | 'refunded';
+export type BookingTrackerStage =
+  | 'requested'
+  | 'partner_accepted'
+  | 'confirmed'
+  | 'on_the_way'
+  | 'service_started'
+  | 'completed';
+export type SupportTicketCategory =
+  | 'payment'
+  | 'booking'
+  | 'refund'
+  | 'safety'
+  | 'verification'
+  | 'technical';
+export type SupportTicketStatus = 'open' | 'in_progress' | 'resolved' | 'closed';
+export type PaymentDisplayCode =
+  | 'PENDING_PAYMENT'
+  | 'PAYMENT_VERIFICATION'
+  | 'PAYMENT_SUCCESSFUL'
+  | 'PAYMENT_FAILED'
+  | 'PAYMENT_REFUND_PROCESSING'
+  | 'PAYMENT_REFUNDED';
+export type PaymentVerificationMethod = 'admin_manual_utr';
+export type ReceiverVpaStatus =
+  | 'unconfigured'
+  | 'format_valid_unverified'
+  | 'verified_merchant'
+  | 'unsupported';
+export type RefundStatus = 'requested' | 'approved' | 'refund_processing' | 'refunded' | 'rejected';
 export type PayoutStatus = 'pending' | 'paid' | 'rejected';
 export type SosStatus = 'active' | 'seen' | 'resolved';
 export type NameMatchLevel = 'match' | 'partial' | 'mismatch';
+export type NoShowStatus = 'none' | 'no_show_pending' | 'confirmed_no_show' | 'exception_approved';
+export type PenaltyStatus = 'applied' | 'appealed' | 'waived';
 
 export interface EmergencyContact {
   name: string;
@@ -85,6 +115,7 @@ export interface UserProfile {
   verifiedName?: string;
   blocked?: boolean;
   blockedReason?: string;
+  blockedCallers?: string[];
   emergencyContact?: EmergencyContact;
   notificationPrefs?: NotificationPrefs;
   soundPrefs?: SoundPrefs;
@@ -125,6 +156,8 @@ export interface PartnerListing {
   languages: string[];
   interests: string[];
   activities: ActivityId[];
+  activityBadges?: string[];
+  verifiedBadges?: string[];
   availabilityDays: string[];
   available: boolean;
   approved: boolean;
@@ -154,8 +187,10 @@ export interface PartnerVerificationRecord {
   videoMimeType?: string;
   idProofStorageType: 'storage' | 'firestore_inline';
   idProofUrl?: string;
+  idProofMimeType?: string;
   addressProofStorageType: 'storage' | 'firestore_inline';
   addressProofUrl?: string;
+  addressProofMimeType?: string;
   fullAddress: string;
   district: string;
   city: string;
@@ -195,11 +230,28 @@ export interface Booking {
   // Snapshot pricing (immutable after creation)
   hourlyRate: number;
   amount: number;
-  platformFee: number; // 15%
-  partnerEarning: number; // 85%
+  platformFee: number;
+  partnerEarning: number;
+  fixedFee?: number;
+  commissionPercentApplied?: number;
+  platformFeeEnabledApplied?: boolean;
   status: BookingStatus;
+  paymentStatus?: PaymentStatus;
   partnerDecision?: 'pending' | 'accepted' | 'declined';
+  trackerStage?: BookingTrackerStage;
+  onTheWayAt?: number;
+  serviceStartedAt?: number;
+  completedAt?: number;
+  qrToken?: string;
+  qrVerifiedAt?: number;
+  qrVerifiedBy?: string;
   paymentAttempts: number;
+  receiptId?: string;
+  paidAt?: Timestamp | number | null;
+  paymentMethod?: PaymentVerificationMethod;
+  refunded?: boolean;
+  refundTxnRef?: string;
+  refundedAt?: Timestamp | number | null;
   cancellationReason?: string;
   cancelledBy?: 'customer' | 'partner' | 'admin';
   disputeFrozen?: boolean;
@@ -208,6 +260,21 @@ export interface Booking {
   partnerReviewed?: boolean;
   arrivedCustomer?: boolean;
   arrivedPartner?: boolean;
+  partnerCheckedInAt?: number;
+  partnerCheckInLat?: number | null;
+  partnerCheckInLng?: number | null;
+  partnerCheckInVerified?: boolean;
+  partnerCheckInDistanceMeters?: number | null;
+  partnerCheckInLocationDenied?: boolean;
+  noShowStatus?: NoShowStatus;
+  noShowReason?: string;
+  partnerExplanation?: string;
+  noShowDetectedAt?: number;
+  noShowResolvedAt?: number;
+  exceptionApprovedReason?: string;
+  reminder30Sent?: boolean;
+  noShowPenaltyApplied?: boolean;
+  refundProcessed?: boolean;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -225,10 +292,41 @@ export interface PaymentRecord {
   utrNumber: string;
   screenshotStorageType?: 'storage' | 'firestore_inline' | 'none';
   screenshotUrl?: string;
+  screenshotMimeType?: string;
   status: PaymentStatus;
+  verificationMethod?: PaymentVerificationMethod;
+  receiptId?: string;
+  walletCredited?: boolean;
+  refunded?: boolean;
   rejectionReason?: string;
   submittedAt?: Timestamp | null;
+  paidAt?: Timestamp | null;
   reviewedAt?: Timestamp | null;
+}
+
+export interface ReceiptRecord {
+  id: string;
+  bookingId: string;
+  customerId: string;
+  customerName: string;
+  partnerId: string;
+  partnerName: string;
+  activity: ActivityId | string;
+  outingDate: string;
+  outingStartTime: string;
+  durationHours: number;
+  meetingPlace: string;
+  city: string;
+  district: string;
+  amount: number;
+  platformFee: number;
+  partnerEarning: number;
+  paymentStatus: 'PAID' | 'REFUNDED';
+  transactionRef: string;
+  verificationMethod: PaymentVerificationMethod;
+  upiIdUsed?: string;
+  issuedAtIso: string;
+  createdAt?: Timestamp | null;
 }
 
 export interface WalletData {
@@ -237,6 +335,9 @@ export interface WalletData {
   pendingBalance: number;
   totalEarned: number;
   frozenBalance: number;
+  penaltyDueBalance?: number;
+  totalPenalties?: number;
+  totalWithdrawn?: number;
   updatedAt?: Timestamp | null;
 }
 
@@ -267,11 +368,53 @@ export interface RefundRecord {
   refundPercent: number;
   reason: string;
   status: RefundStatus;
+  refundSource?: 'customer_cancel' | 'partner_noshow';
+  refundTxnRef?: string;
+  receiptId?: string;
   refundUtr?: string;
   adminNote?: string;
+  confirmedTransfer?: boolean;
+  refundConfirmedAt?: number;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
+
+export interface PartnerPenalty {
+  id: string;
+  bookingId: string;
+  partnerId: string;
+  partnerName: string;
+  customerId: string;
+  customerName: string;
+  amount: number;
+  reason: string;
+  status: PenaltyStatus;
+  appealReason?: string;
+  appealSubmittedAt?: Timestamp | null;
+  resolvedNote?: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface PlatformAnnouncement {
+  id: string;
+  title: string;
+  body: string;
+  category: 'feature' | 'event' | 'announcement' | 'partner_update';
+  targetDistrict?: string;
+  sentCount?: number;
+  createdBy?: string;
+  createdAt?: Timestamp | null;
+}
+
+export type SystemMessageKey =
+  | 'booking_requested'
+  | 'payment_pending'
+  | 'payment_confirmed'
+  | 'booking_approved'
+  | 'booking_cancelled'
+  | 'booking_completed'
+  | 'call_log';
 
 export interface ChatMessage {
   id: string;
@@ -280,7 +423,39 @@ export interface ChatMessage {
   senderName: string;
   text: string;
   flagged?: boolean;
+  isSystem?: boolean;
+  systemKey?: SystemMessageKey;
+  callMeta?: {
+    callId: string;
+    callType: 'audio' | 'video';
+    outcome: 'completed' | 'missed' | 'declined' | 'cancelled';
+    durationSeconds?: number;
+  };
   createdAt?: Timestamp | null;
+}
+
+export type CallType = 'audio' | 'video';
+export type CallStatus = 'ringing' | 'active' | 'ended' | 'declined' | 'missed' | 'cancelled';
+
+export interface CallSession {
+  id: string;
+  bookingId: string;
+  callerId: string;
+  callerName: string;
+  callerPhoto?: string;
+  calleeId: string;
+  calleeName: string;
+  calleePhoto?: string;
+  type: CallType;
+  status: CallStatus;
+  offer?: { type: 'offer'; sdp: string };
+  answer?: { type: 'answer'; sdp: string };
+  durationSeconds?: number;
+  endedBy?: string;
+  createdAt?: Timestamp | null;
+  answeredAt?: Timestamp | null;
+  endedAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
 }
 
 export interface Review {
@@ -289,9 +464,59 @@ export interface Review {
   fromUid: string;
   fromName: string;
   toUid: string;
+  partnerName?: string;
   role: 'customer_to_partner' | 'partner_to_customer';
   rating: number;
+  tags?: string[];
   comment: string;
+  createdAt?: Timestamp | null;
+}
+
+export interface SupportTicket {
+  id: string;
+  userId: string;
+  userName: string;
+  userRole: UserMode;
+  category: SupportTicketCategory;
+  subject: string;
+  bookingId?: string;
+  status: SupportTicketStatus;
+  screenshotUrl?: string;
+  screenshotMimeType?: string;
+  screenshotStorageType?: 'storage' | 'firestore_inline' | 'none';
+  lastMessagePreview?: string;
+  messageCount?: number;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface SupportMessage {
+  id: string;
+  ticketId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: 'user' | 'admin';
+  text: string;
+  screenshotUrl?: string;
+  screenshotMimeType?: string;
+  createdAt?: Timestamp | null;
+}
+
+export interface QrVerificationRecord {
+  bookingId: string;
+  customerId: string;
+  customerName: string;
+  partnerId: string;
+  partnerName: string;
+  activity: string;
+  date: string;
+  startTime: string;
+  durationHours: number;
+  meetingPlace: string;
+  qrToken: string;
+  verifiedBy: string;
+  verifiedAtMs: number;
+  method: 'camera' | 'image' | 'manual';
   createdAt?: Timestamp | null;
 }
 
@@ -300,7 +525,7 @@ export interface AppNotification {
   userId: string;
   title: string;
   body: string;
-  type: 'booking' | 'payment' | 'partner' | 'sos' | 'refund' | 'chat' | 'system';
+  type: 'booking' | 'payment' | 'partner' | 'approval' | 'fun' | 'sos' | 'refund' | 'chat' | 'call' | 'support' | 'system';
   targetScreen?: string;
   targetId?: string;
   read: boolean;
@@ -314,7 +539,18 @@ export type ProfileActivityEventType =
   | 'photo_changed'
   | 'languages_updated'
   | 'interests_updated'
-  | 'emergency_updated';
+  | 'emergency_updated'
+  | 'partner_application'
+  | 'partner_profile_edited'
+  | 'booking_created'
+  | 'booking_status'
+  | 'booking_cancelled'
+  | 'payment_submitted'
+  | 'payment_verified'
+  | 'payout_requested'
+  | 'refund_requested'
+  | 'support_created'
+  | 'sos_submitted';
 
 export interface AdminProfileActivityEvent {
   id: string;
@@ -355,6 +591,8 @@ export interface SosAlert {
   verified?: boolean;
   bookingId?: string;
   bookingSummary?: string;
+  emergencyNote?: string;
+  locationShared?: boolean;
   emergencyContact?: EmergencyContact;
   payoutUpiId?: string;
   payoutUpiHolderName?: string;
@@ -365,6 +603,8 @@ export interface SosAlert {
   locationDenied?: boolean;
   lastLocationAt?: number;
   status: SosStatus;
+  adminResponse?: string;
+  adminRespondedAt?: number;
   resolvedNote?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
@@ -398,10 +638,19 @@ export interface SafetyReport {
 
 export interface AppSettings {
   upiId: string;
+  payeeName?: string;
+  merchantCode?: string;
+  receiverVpaStatus?: ReceiverVpaStatus;
+  vpaVerifiedAt?: string;
+  vpaLastError?: string;
   minRate: number;
   maxRate: number;
   commissionPercent: number;
-  upiChangeLog: Array<{ upiId: string; changedAt: string }>;
+  fixedPlatformFee?: number;
+  platformFeeEnabled?: boolean;
+  noShowGraceMinutes?: number;
+  noShowPenaltyAmount?: number;
+  upiChangeLog: Array<{ upiId: string; payeeName?: string; merchantCode?: string; changedAt: string }>;
   adminOnlineAt?: number;
   updatedAt?: Timestamp | null;
 }
@@ -419,6 +668,7 @@ export type AppTab = 'home' | 'search' | 'bookings' | 'chat' | 'profile';
 export type SubPage =
   | null
   | 'notifications'
+  | 'receipts'
   | 'terms'
   | 'emergency'
   | 'settings'
@@ -430,14 +680,23 @@ export type SubPage =
   | 'partner_listing'
   | 'partner_wallet'
   | 'live_tracking'
+  | 'support'
+  | 'upi_auto_verify'
   | 'admin_dashboard'
+  | 'admin_analytics'
   | 'admin_verifications'
   | 'admin_payments'
+  | 'admin_receipts'
   | 'admin_payouts'
   | 'admin_refunds'
+  | 'admin_reviews'
+  | 'admin_support'
+  | 'admin_qr_history'
+  | 'admin_no_shows'
   | 'admin_bookings'
   | 'admin_users'
   | 'admin_profile_activity'
+  | 'admin_notifications'
   | 'admin_sos_reports'
   | 'admin_active_meets'
   | 'admin_health'

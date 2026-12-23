@@ -124,14 +124,29 @@ export function handleFirestoreError(
 }
 
 export async function testConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return false;
+  }
+  const hasCoreConfig =
+    !isMissingOrPlaceholder(FIREBASE_CONFIG.apiKey) &&
+    !isMissingOrPlaceholder(FIREBASE_CONFIG.projectId) &&
+    Boolean(FIREBASE_CONFIG.firestoreDatabaseId);
+  if (!hasCoreConfig) {
+    console.error('Please check your Firebase configuration.');
+    return false;
+  }
   try {
-    await withTimeout(getDocFromServer(doc(db, 'test', 'connection')), 7000, 'Firestore connection');
+    await withTimeout(getDocFromServer(doc(db, 'test', 'connection')), 12000, 'Firestore connection');
     return true;
   } catch (error) {
     if (error instanceof Error) {
       const msg = error.message.toLowerCase();
-      if (msg.includes('client is offline') || msg.includes('timed out')) {
-        console.error('Please check your Firebase configuration.');
+      if (msg.includes('client is offline')) {
+        console.warn('Firestore client is temporarily offline. Will retry automatically.');
+        return false;
+      }
+      if (msg.includes('timed out')) {
+        console.warn('Firestore connection check timed out. Network may be slow.');
         return false;
       }
     }

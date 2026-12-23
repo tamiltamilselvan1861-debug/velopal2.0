@@ -5,6 +5,7 @@ import type {
   AdminProfileActivityEvent,
   EmergencyContact,
   ProfileActivityEventType,
+  SubPage,
   UserProfile,
 } from '../types';
 
@@ -117,9 +118,57 @@ export function buildProfileActivityTitle(eventType: ProfileActivityEventType): 
       return 'A user has updated their languages.';
     case 'emergency_updated':
       return 'Emergency contact details updated.';
+    case 'partner_application':
+      return 'New partner verification proof submitted.';
+    case 'partner_profile_edited':
+      return 'Partner edited profile or listing.';
+    case 'booking_created':
+      return 'New booking request created.';
+    case 'booking_status':
+      return 'Booking status updated.';
+    case 'booking_cancelled':
+      return 'Booking cancelled by member.';
+    case 'payment_submitted':
+      return 'New payment proof submitted.';
+    case 'payment_verified':
+      return 'Payment verified & booking confirmed.';
+    case 'payout_requested':
+      return 'Partner requested UPI payout.';
+    case 'refund_requested':
+      return 'Customer requested booking refund.';
+    case 'support_created':
+      return 'New support ticket created.';
+    case 'sos_submitted':
+      return 'Emergency Help alert submitted.';
     case 'profile_updated':
     default:
       return 'User profile information has been updated.';
+  }
+}
+
+export function resolveAdminActivitySubPage(eventType: ProfileActivityEventType): SubPage {
+  switch (eventType) {
+    case 'partner_application':
+      return 'admin_verifications';
+    case 'partner_profile_edited':
+      return 'admin_users';
+    case 'booking_created':
+    case 'booking_status':
+    case 'booking_cancelled':
+      return 'admin_bookings';
+    case 'payment_submitted':
+    case 'payment_verified':
+      return 'admin_payments';
+    case 'payout_requested':
+      return 'admin_payouts';
+    case 'refund_requested':
+      return 'admin_refunds';
+    case 'support_created':
+      return 'admin_support';
+    case 'sos_submitted':
+      return 'admin_sos_reports';
+    default:
+      return 'admin_users';
   }
 }
 
@@ -142,6 +191,7 @@ export function detectProfileActivity(
     city: after.city,
     bio: after.bio,
     languages: after.languages,
+    interests: after.interests,
     emergencyContact: after.emergencyContact || undefined,
   });
 
@@ -168,6 +218,7 @@ export function detectProfileActivity(
     city: before.city,
     bio: before.bio,
     languages: before.languages,
+    interests: before.interests,
     emergencyContact: before.emergencyContact || undefined,
   });
 
@@ -338,4 +389,69 @@ export function buildProfileSnapshotFromUser(u: UserProfile, overrides?: Partial
     updatedAt: u.updatedAt || null,
     ...overrides,
   };
+}
+
+/**
+ * Emits a deduplicated operational event (partner verification submission, new booking,
+ * booking status update, or payment proof upload) to the admin-only activity feed.
+ * Uses deterministic doc IDs so retries and backend triggers never create duplicates.
+ */
+export async function emitAdminEvent(params: {
+  userId: string;
+  displayName: string;
+  photoURL?: string;
+  photoThumb?: string;
+  eventType: ProfileActivityEventType;
+  title?: string;
+  summary: string;
+  changedFields?: string[];
+  district?: string;
+  city?: string;
+  approxLat?: number | null;
+  approxLng?: number | null;
+  locationPermitted?: boolean;
+  dedupRef?: string;
+}): Promise<boolean> {
+  const fields = params.changedFields && params.changedFields.length > 0
+    ? params.changedFields
+    : [params.dedupRef || params.eventType];
+  const dedupKey = buildProfileActivityDedupKey(params.userId, params.eventType, fields);
+
+  const hasValidCoords =
+    typeof params.approxLat === 'number' &&
+    typeof params.approxLng === 'number' &&
+    Number.isFinite(params.approxLat) &&
+    Number.isFinite(params.approxLng);
+
+  try {
+    await setDoc(doc(db, 'admin_profile_activity', dedupKey), {
+      userId: params.userId,
+      displayName: (params.displayName || 'VeloPal Member').slice(0, 80),
+      photoURL: (params.photoURL || '').slice(0, 500),
+      photoThumb: (params.photoThumb || '').slice(0, 25000),
+      eventType: params.eventType,
+      title: (params.title || buildProfileActivityTitle(params.eventType)).slice(0, 120),
+      summary: params.summary.slice(0, 240),
+      changedFields: fields.slice(0, 12),
+      completionPercent: 100,
+      completionMissing: [],
+      district: (params.district || '').slice(0, 60),
+      city: (params.city || '').slice(0, 60),
+      locationPermitted: Boolean(params.locationPermitted ?? hasValidCoords),
+      approxLat: hasValidCoords ? params.approxLat! : null,
+      approxLng: hasValidCoords ? params.approxLng! : null,
+      languages: [],
+      interests: [],
+      emergencyContact: null,
+      accountCreatedAt: null,
+      profileUpdatedAt: serverTimestamp(),
+      dedupKey,
+      read: false,
+      source: 'client',
+      createdAt: serverTimestamp(),
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }

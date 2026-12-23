@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
+import { AnimatePresence } from 'framer-motion';
 import confetti from 'canvas-confetti';
 import {
   collection,
@@ -35,6 +36,8 @@ import type {
   AppSettings,
   AppTab,
   Booking,
+  CallSession,
+  CallType,
   SosAlert,
   SubPage,
   UserMode,
@@ -59,6 +62,7 @@ import {
   NotificationsPage,
   PrivacyPage,
   ProfilePage,
+  ReceiptsPage,
   SettingsPage,
   TermsPage,
 } from './components/pages/ProfileNotificationsPages';
@@ -68,14 +72,18 @@ import {
   PermissionsPage,
 } from './components/pages/PermissionsPage';
 import { EditProfilePage } from './components/pages/EditProfilePage';
+import { UpiAutoVerifyPage } from './components/pages/UpiAutoVerifyPage';
 import {
   refreshFcmToken,
   registerServiceWorkers,
   setupForegroundMessageListener,
 } from './lib/push';
-import { DEFAULT_NOTIFICATION_PREFS, isInQuietHours, playNotificationSound, unlockAudio } from './lib/sound';
+import { DEFAULT_NOTIFICATION_PREFS, isInQuietHours, playNotificationSound, playSosSiren, stopSosSiren, unlockAudio } from './lib/sound';
+import { readPendingUpiSession } from './lib/upi';
+import { readCachedSoundPrefs, writeCachedSoundPrefs } from './lib/soundPrefsStore';
 import {
   checkComebackReminder,
+  resolveNotificationRoute,
   startNearbyPartnerWatcher,
   touchUserLastActive,
 } from './lib/smartNotifications';
@@ -86,46 +94,70 @@ import {
   PartnerWalletPage,
 } from './components/pages/PartnerPages';
 import {
+  AdminAnalyticsPage,
   AdminDashboardPage,
+  AdminNoShowsPage,
+  AdminNotificationsPage,
   AdminPaymentsPage,
   AdminPayoutsPage,
+  AdminQrHistoryPage,
+  AdminReceiptsPage,
   AdminRefundsPage,
+  AdminReviewsPage,
   AdminSelfCheckPage,
   AdminSettingsPage,
   AdminSimpleListPage,
   AdminVerificationsPage,
 } from './components/pages/AdminPages';
+import { AdminSupportPage, SupportPage } from './components/pages/SupportPages';
 import { AdminProfileActivityPage } from './components/pages/AdminProfileActivityPage';
 import { emitAdminProfileActivity } from './lib/profileActivity';
 import { ActiveSosScreen, AdminSosOverlay } from './components/sos/SosOverlays';
+import { CallOverlay } from './components/chat/CallOverlay';
+import {
+  answerIncomingCall,
+  declineIncomingCall,
+  startOutgoingCall,
+  type ActiveCallHandle,
+} from './lib/webrtc';
 
 const SUBPAGE_TITLES: Record<Exclude<SubPage, null>, string> = {
   notifications: 'Notifications',
+  receipts: 'Payment Receipts',
   terms: 'Terms & Conditions',
   emergency: 'Emergency Contact',
   settings: 'Settings',
   privacy: 'Privacy Notice',
   permissions: 'Permissions',
   profile_edit: 'My Profile',
+  support: 'Support & Help',
   partner_verification: 'ID Verification',
   partner_dashboard: 'Partner Dashboard',
   partner_listing: 'Edit Listing',
   partner_wallet: 'Wallet',
   live_tracking: 'Live Trip Tracking',
   admin_dashboard: 'Admin Panel',
+  admin_analytics: 'Platform Analytics',
   admin_verifications: 'Partner Verification',
   admin_payments: 'Payments',
+  admin_receipts: 'Payment Receipts',
   admin_payouts: 'Payouts',
   admin_refunds: 'Refunds',
+  admin_reviews: 'Reviews Moderation',
+  admin_support: 'Support Desk',
+  admin_qr_history: 'QR Check-In Audit',
+  admin_no_shows: 'No-Shows & Penalties',
   admin_bookings: 'Bookings',
   admin_users: 'Users',
   admin_profile_activity: 'Profile Activity',
+  admin_notifications: 'Platform Notifications',
   admin_sos_reports: 'SOS & Reports',
   admin_active_meets: 'Active Meets',
   admin_health: 'Health',
   admin_errors: 'Error Logs',
   admin_self_check: 'Self-check',
   admin_settings: 'Admin Settings',
+  upi_auto_verify: 'UPI Auto-Verify',
 };
 
 function VeloPalApp() {
@@ -152,7 +184,7 @@ function VeloPalApp() {
   });
 
   const [phase, setPhase] = useState<'splash' | 'onboarding' | 'app'>(() => {
-    if (autoStart || sharedTripId) return 'app';
+    if (autoStart || sharedTripId || params.get('page') === 'upi_auto_verify') return 'app';
     try {
       if (localStorage.getItem('vp_onboarded') === 'true') return 'app';
     } catch {
@@ -172,8 +204,12 @@ function VeloPalApp() {
     }
   });
 
-  const [activeTab, setActiveTab] = useState<AppTab>('home');
-  const [subPage, setSubPage] = useState<SubPage>(null);
+  const [activeTab, setActiveTab] = useState<AppTab>(() =>
+    readPendingUpiSession() ? 'bookings' : 'home'
+  );
+  const [subPage, setSubPage] = useState<SubPage>(() =>
+    params.get('page') === 'upi_auto_verify' ? 'upi_auto_verify' : null
+  );
   const [activeChatBookingId, setActiveChatBookingId] = useState<string | null>(null);
   const [trackingBooking, setTrackingBooking] = useState<Booking | null>(null);
   const [selectedDistrict, setSelectedDistrict] = useState('Chennai');
@@ -187,6 +223,8 @@ function VeloPalApp() {
     minRate: DEFAULT_MIN_RATE,
     maxRate: DEFAULT_MAX_RATE,
     commissionPercent: 15,
+    fixedPlatformFee: 0,
+    platformFeeEnabled: true,
     upiChangeLog: [],
   });
 
@@ -196,6 +234,16 @@ function VeloPalApp() {
   const [emailLinkPromptOpen, setEmailLinkPromptOpen] = useState(false);
   const [emailLinkConfirmInput, setEmailLinkConfirmInput] = useState('');
   const [emailLinkCompleting, setEmailLinkCompleting] = useState(false);
+  const [activeCall, setActiveCall] = useState<CallSession | null>(null);
+  const [localCallStream, setLocalCallStream] = useState<MediaStream | null>(null);
+  const [remoteCallStream, setRemoteCallStream] = useState<MediaStream | null>(null);
+  const [callMuted, setCallMuted] = useState(false);
+  const [callVideoOff, setCallVideoOff] = useState(false);
+  const [callElapsedSeconds, setCallElapsedSeconds] = useState(0);
+  const callHandleRef = useRef<ActiveCallHandle | null>(null);
+  const callAnsweredAtRef = useRef<number | null>(null);
+  const activeCallRef = useRef<CallSession | null>(null);
+  activeCallRef.current = activeCall;
   const sosSendingRef = useRef(false);
   const userProfileRef = useRef<UserProfile | null>(null);
   userProfileRef.current = userProfile;
@@ -270,25 +318,152 @@ function VeloPalApp() {
     };
   }, []);
 
-  // Handle notification click deep-links from service worker
+  // Call timer while connected
   useEffect(() => {
+    if (!activeCall || activeCall.status !== 'active') {
+      callAnsweredAtRef.current = null;
+      setCallElapsedSeconds(0);
+      return;
+    }
+    if (!callAnsweredAtRef.current) {
+      callAnsweredAtRef.current = Date.now();
+    }
+    const id = window.setInterval(() => {
+      if (callAnsweredAtRef.current) {
+        setCallElapsedSeconds(Math.max(0, Math.floor((Date.now() - callAnsweredAtRef.current) / 1000)));
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [activeCall?.id, activeCall?.status]);
+
+  const resetCallState = useCallback(() => {
+    callHandleRef.current?.dispose();
+    callHandleRef.current = null;
+    callAnsweredAtRef.current = null;
+    setActiveCall(null);
+    setLocalCallStream(null);
+    setRemoteCallStream(null);
+    setCallMuted(false);
+    setCallVideoOff(false);
+    setCallElapsedSeconds(0);
+  }, []);
+
+  const handleAcceptCallDoc = useCallback(
+    async (callToAccept: CallSession) => {
+      const uid = firebaseUser?.uid;
+      if (!uid) return;
+      try {
+        callHandleRef.current?.dispose();
+        const handle = await answerIncomingCall({
+          call: callToAccept,
+          userId: uid,
+          onCallDocUpdate: (updated) => setActiveCall(updated),
+          onRemoteStream: (stream) => setRemoteCallStream(stream),
+          onClosed: (reason) => {
+            resetCallState();
+            if (reason === 'declined') showToast('Call declined.', 'info');
+            else if (reason === 'missed') showToast('Missed call.', 'info');
+          },
+          onError: (msg) => showToast(msg, 'error'),
+        });
+        callHandleRef.current = handle;
+        setLocalCallStream(handle.localStream);
+      } catch (err) {
+        showToast(sanitizeErrorMessage(err), 'error');
+        resetCallState();
+      }
+    },
+    [firebaseUser?.uid, resetCallState, showToast]
+  );
+
+  // Handle notification & incoming-call clicks from service worker or URL params
+  useEffect(() => {
+    const processCallUrlParam = async () => {
+      if (!firebaseUser?.uid) return;
+      const url = new URL(window.location.href);
+      const callId = url.searchParams.get('call');
+      const action = url.searchParams.get('action');
+      if (!callId) return;
+      url.searchParams.delete('call');
+      url.searchParams.delete('action');
+      window.history.replaceState({}, document.title, url.pathname + url.search);
+      try {
+        const snap = await getDoc(doc(db, 'calls', callId));
+        if (!snap.exists()) return;
+        const call = { id: snap.id, ...(snap.data() as Omit<CallSession, 'id'>) };
+        if (call.status !== 'ringing') return;
+        if (action === 'decline') {
+          await declineIncomingCall(call, firebaseUser.uid);
+          resetCallState();
+        } else if (action === 'accept') {
+          await handleAcceptCallDoc(call);
+        } else {
+          setActiveCall(call);
+        }
+      } catch {
+        // ignore stale deep link
+      }
+    };
+    void processCallUrlParam();
+
     if (!('serviceWorker' in navigator)) return;
     const onMsg = (e: MessageEvent) => {
+      if (e.data?.type === 'VP_CALL_ACTION' && e.data.callId && firebaseUser?.uid) {
+        const callId = String(e.data.callId);
+        const action = String(e.data.action || 'open');
+        void getDoc(doc(db, 'calls', callId)).then((snap) => {
+          if (!snap.exists()) return;
+          const call = { id: snap.id, ...(snap.data() as Omit<CallSession, 'id'>) };
+          if (call.status !== 'ringing') return;
+          if (action === 'decline') {
+            void declineIncomingCall(call, firebaseUser.uid);
+            resetCallState();
+          } else if (action === 'accept') {
+            void handleAcceptCallDoc(call);
+          } else {
+            setActiveCall(call);
+          }
+        });
+        return;
+      }
       if (e.data?.type === 'VP_NOTIF_CLICK') {
-        const screen = String(e.data.targetScreen || 'notifications');
-        if (screen === 'bookings' || screen === 'chat' || screen === 'home') {
-          setSubPage(null);
-          setActiveTab(screen as AppTab);
-        } else if (screen.startsWith('admin_')) {
-          setSubPage(screen as SubPage);
+        const route = resolveNotificationRoute({
+          type: typeof e.data.notifType === 'string' ? e.data.notifType : undefined,
+          targetScreen: typeof e.data.targetScreen === 'string' ? e.data.targetScreen : 'notifications',
+          targetId: typeof e.data.targetId === 'string' ? e.data.targetId : undefined,
+        });
+        if (route.subPage) {
+          setSubPage(route.subPage as SubPage);
         } else {
-          setSubPage(screen as SubPage);
+          setSubPage(null);
+          if (route.tab === 'chat' && route.bookingId) {
+            setActiveChatBookingId(route.bookingId);
+          }
+          if (route.tab) {
+            setActiveTab(route.tab);
+          }
         }
       }
     };
     navigator.serviceWorker.addEventListener('message', onMsg);
     return () => navigator.serviceWorker.removeEventListener('message', onMsg);
-  }, []);
+  }, [firebaseUser?.uid, handleAcceptCallDoc, resetCallState]);
+
+  useEffect(() => {
+    if (!firebaseUser?.uid) return;
+    const url = new URL(window.location.href);
+    const notifTarget = url.searchParams.get('notif');
+    if (!notifTarget) return;
+    url.searchParams.delete('notif');
+    window.history.replaceState({}, document.title, url.pathname + url.search);
+    const route = resolveNotificationRoute({ targetScreen: notifTarget });
+    if (route.subPage) {
+      setSubPage(route.subPage as SubPage);
+    } else if (route.tab) {
+      setSubPage(null);
+      setActiveTab(route.tab);
+    }
+  }, [firebaseUser?.uid]);
 
   // Auth listener
   useEffect(() => {
@@ -368,10 +543,15 @@ function VeloPalApp() {
       try {
         const snap = await getDoc(userRef);
         if (!snap.exists()) {
+          const safeDisplayName = (u.displayName || 'VeloPal Member').trim().slice(0, 80) || 'VeloPal Member';
+          const safePhotoUrl =
+            u.photoURL && u.photoURL.startsWith('https://') && u.photoURL.length <= 500
+              ? u.photoURL
+              : '';
           await setDoc(userRef, {
             uid: u.uid,
-            displayName: u.displayName || 'VeloPal Member',
-            photoURL: u.photoURL || '',
+            displayName: safeDisplayName,
+            photoURL: safePhotoUrl,
             district: 'Chennai',
             city: '',
             is18Confirmed: true,
@@ -387,8 +567,8 @@ function VeloPalApp() {
           });
           void emitAdminProfileActivity(null, {
             uid: u.uid,
-            displayName: u.displayName || 'VeloPal Member',
-            photoURL: u.photoURL || '',
+            displayName: safeDisplayName,
+            photoURL: safePhotoUrl,
             district: 'Chennai',
             city: '',
           });
@@ -410,7 +590,12 @@ function VeloPalApp() {
 
     const unsubUser = onSnapshot(userRef, (snap) => {
       if (snap.exists()) {
-        const p = snap.data() as UserProfile;
+        const raw = snap.data() as UserProfile;
+        if (raw.soundPrefs) {
+          writeCachedSoundPrefs(u.uid, raw.soundPrefs);
+        }
+        const cachedSound = raw.soundPrefs || readCachedSoundPrefs(u.uid) || undefined;
+        const p: UserProfile = { ...raw, ...(cachedSound ? { soundPrefs: cachedSound } : {}) };
         setUserProfile(p);
         if (p.district) setSelectedDistrict(p.district);
         if (comebackCheckedRef.current !== u.uid) {
@@ -422,6 +607,8 @@ function VeloPalApp() {
           });
         }
       }
+    }, () => {
+      // Ignore permission/offline listener errors until rules are deployed
     });
 
     const unsubNearbyPartners = startNearbyPartnerWatcher({
@@ -435,6 +622,8 @@ function VeloPalApp() {
       if (snap.exists()) {
         setSettings((prev) => ({ ...prev, ...(snap.data() as Partial<AppSettings>) }));
       }
+    }, () => {
+      // Ignore permission/offline listener errors gracefully
     });
 
     let seenNotifIds = new Set<string>();
@@ -463,6 +652,9 @@ function VeloPalApp() {
             }
           }
         });
+      },
+      () => {
+        // Ignore permission/offline listener errors gracefully
       }
     );
 
@@ -484,6 +676,42 @@ function VeloPalApp() {
           .map((d) => ({ id: d.id, ...(d.data() as Omit<SosAlert, 'id'>) }))
           .find((a) => a.status !== 'resolved');
         setMyActiveSos(active || null);
+      },
+      () => {
+        setMyActiveSos(null);
+      }
+    );
+
+    const unsubIncomingCalls = onSnapshot(
+      query(collection(db, 'calls'), where('calleeId', '==', u.uid), where('status', '==', 'ringing'), limit(5)),
+      (snap) => {
+        const blockedCallers = userProfileRef.current?.blockedCallers || [];
+        const allRinging = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CallSession, 'id'>) }));
+        allRinging.forEach((c) => {
+          if (c.status === 'ringing' && blockedCallers.includes(c.callerId)) {
+            void declineIncomingCall(c, u.uid).catch(() => undefined);
+          }
+        });
+        const ringing = allRinging.find(
+          (c) => c.status === 'ringing' && !blockedCallers.includes(c.callerId)
+        );
+        if (ringing) {
+          if (!activeCallRef.current) {
+            setActiveCall(ringing);
+            const cur = userProfileRef.current;
+            playNotificationSound(cur?.soundPrefs, cur?.notificationPrefs, false);
+          }
+        } else if (
+          activeCallRef.current &&
+          activeCallRef.current.calleeId === u.uid &&
+          activeCallRef.current.status === 'ringing' &&
+          !callHandleRef.current
+        ) {
+          setActiveCall(null);
+        }
+      },
+      () => {
+        // Ignore rule/offline errors gracefully
       }
     );
 
@@ -493,6 +721,7 @@ function VeloPalApp() {
       unsubSettings();
       unsubNotifs();
       unsubMySos();
+      unsubIncomingCalls();
       unsubFcm();
     };
   }, [authStatus.state, authStatus.user]);
@@ -522,12 +751,18 @@ function VeloPalApp() {
           }
         }
         setAdminSosAlerts(list);
+      },
+      () => {
+        setAdminSosAlerts([]);
       }
     );
     const unsubProfileActivity = onSnapshot(
       query(collection(db, 'admin_profile_activity'), limit(100)),
       (snap) => {
         setAdminActivityUnread(snap.docs.filter((d) => d.data().read === false).length);
+      },
+      () => {
+        setAdminActivityUnread(0);
       }
     );
     return () => {
@@ -583,6 +818,63 @@ function VeloPalApp() {
     }
   };
 
+  const handleStartCall = async (booking: Booking, callType: CallType) => {
+    if (!userProfile) return;
+    if (activeCallRef.current) {
+      showToast('You already have a call in progress.', 'info');
+      return;
+    }
+    try {
+      const handle = await startOutgoingCall({
+        booking,
+        caller: userProfile,
+        callType,
+        onCallDocUpdate: (call) => setActiveCall(call),
+        onRemoteStream: (stream) => setRemoteCallStream(stream),
+        onClosed: (reason) => {
+          resetCallState();
+          if (reason === 'declined') showToast('Call was declined.', 'info');
+          else if (reason === 'missed') showToast('No answer.', 'info');
+        },
+        onError: (msg) => showToast(msg, 'error'),
+      });
+      callHandleRef.current = handle;
+      setLocalCallStream(handle.localStream);
+    } catch (err) {
+      showToast(sanitizeErrorMessage(err), 'error');
+      resetCallState();
+    }
+  };
+
+  const handleDeclineActiveCall = async () => {
+    if (!activeCall || !firebaseUser?.uid) {
+      resetCallState();
+      return;
+    }
+    try {
+      await declineIncomingCall(activeCall, firebaseUser.uid);
+    } finally {
+      resetCallState();
+    }
+  };
+
+  const handleEndActiveCall = async () => {
+    try {
+      if (callHandleRef.current) {
+        await callHandleRef.current.endCall(callAnsweredAtRef.current);
+      } else if (activeCall && firebaseUser?.uid) {
+        await updateDoc(doc(db, 'calls', activeCall.id), {
+          status: activeCall.status === 'active' ? 'ended' : 'cancelled',
+          endedBy: firebaseUser.uid,
+          endedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } finally {
+      resetCallState();
+    }
+  };
+
   const handleTriggerSos = async () => {
     if (sosSendingRef.current) return;
     if (!userProfile) {
@@ -590,6 +882,8 @@ function VeloPalApp() {
       return;
     }
     sosSendingRef.current = true;
+    // Play audible emergency siren immediately inside the user gesture so mobile browsers allow sound
+    playSosSiren(5000);
     try {
       const ref = await addDoc(collection(db, 'sos_alerts'), {
         userId: userProfile.uid,
@@ -683,6 +977,45 @@ function VeloPalApp() {
   }
 
   if (authStatus.state === 'signed_out') {
+    if (subPage === 'upi_auto_verify') {
+      const guestProfile: UserProfile = {
+        uid: 'guest',
+        displayName: 'Member',
+        photoURL: '',
+        is18Confirmed: true,
+        partnerStatus: 'not_submitted',
+      };
+      return (
+        <>
+          <GlassBackground reduceEffects={reduceEffects} />
+          <div className="relative z-10 min-h-screen max-w-5xl mx-auto px-4 py-6 sm:py-10 flex flex-col gap-5">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-base font-extrabold tracking-tight text-slate-900 dark:text-white">
+                VeloPal
+              </span>
+              <GlassButton
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  const url = new URL(window.location.href);
+                  url.searchParams.delete('page');
+                  window.history.replaceState({}, document.title, url.pathname + url.search);
+                  setSubPage(null);
+                }}
+              >
+                Sign in to VeloPal
+              </GlassButton>
+            </div>
+            <UpiAutoVerifyPage
+              userProfile={guestProfile}
+              settings={settings}
+              showToast={showToast}
+            />
+          </div>
+          <ToastBanner toast={toast} onDismiss={() => setToast(null)} />
+        </>
+      );
+    }
     return (
       <>
         <GlassBackground reduceEffects={reduceEffects} />
@@ -789,7 +1122,32 @@ function VeloPalApp() {
     if (safeSubPage) {
       switch (safeSubPage) {
         case 'notifications':
-          return <NotificationsPage userProfile={effectiveProfile} showToast={showToast} />;
+          return (
+            <NotificationsPage
+              userProfile={effectiveProfile}
+              showToast={showToast}
+              onOpenTarget={(notif) => {
+                const route = resolveNotificationRoute(notif);
+                if (route.subPage) {
+                  const target = route.subPage as SubPage;
+                  if (target && target.startsWith('partner_') && mode === 'customer') {
+                    setMode('partner');
+                  }
+                  setSubPage(target);
+                  return;
+                }
+                setSubPage(null);
+                if (route.tab === 'chat' && route.bookingId) {
+                  setActiveChatBookingId(route.bookingId);
+                }
+                if (route.tab) {
+                  setActiveTab(route.tab);
+                }
+              }}
+            />
+          );
+        case 'receipts':
+          return <ReceiptsPage userProfile={effectiveProfile} mode={mode} showToast={showToast} />;
         case 'terms':
           return <TermsPage />;
         case 'privacy':
@@ -823,6 +1181,8 @@ function VeloPalApp() {
               showToast={showToast}
             />
           );
+        case 'support':
+          return <SupportPage userProfile={effectiveProfile} mode={mode} showToast={showToast} />;
         case 'partner_verification':
           return <PartnerVerificationPage userProfile={effectiveProfile} showToast={showToast} />;
         case 'partner_dashboard':
@@ -835,20 +1195,46 @@ function VeloPalApp() {
           return <LiveTrackingPage booking={trackingBooking} userProfile={effectiveProfile} mode={mode} showToast={showToast} />;
         case 'admin_dashboard':
           return <AdminDashboardPage settings={settings} onOpenSubPage={setSubPage} showToast={showToast} onTriggerConfetti={fireConfetti} />;
+        case 'admin_analytics':
+          return <AdminAnalyticsPage settings={settings} onOpenSubPage={setSubPage} showToast={showToast} />;
         case 'admin_verifications':
           return <AdminVerificationsPage settings={settings} showToast={showToast} />;
         case 'admin_payments':
-          return <AdminPaymentsPage showToast={showToast} onTriggerConfetti={fireConfetti} />;
+          return <AdminPaymentsPage settings={settings} showToast={showToast} onTriggerConfetti={fireConfetti} />;
+        case 'admin_receipts':
+          return <AdminReceiptsPage showToast={showToast} />;
         case 'admin_payouts':
           return <AdminPayoutsPage showToast={showToast} />;
         case 'admin_refunds':
           return <AdminRefundsPage showToast={showToast} />;
+        case 'admin_reviews':
+          return <AdminReviewsPage showToast={showToast} />;
+        case 'admin_support':
+          return (
+            <AdminSupportPage
+              adminUid={authStatus.user?.uid || effectiveProfile.uid}
+              adminName={authStatus.user?.displayName || 'VeloPal Admin'}
+              showToast={showToast}
+            />
+          );
+        case 'admin_qr_history':
+          return <AdminQrHistoryPage showToast={showToast} />;
+        case 'admin_no_shows':
+          return <AdminNoShowsPage settings={settings} showToast={showToast} />;
         case 'admin_bookings':
           return <AdminSimpleListPage kind="bookings" showToast={showToast} />;
         case 'admin_users':
           return <AdminSimpleListPage kind="users" showToast={showToast} />;
         case 'admin_profile_activity':
-          return <AdminProfileActivityPage isAuthorizedAdmin={authStatus.isAdmin} showToast={showToast} />;
+          return (
+            <AdminProfileActivityPage
+              isAuthorizedAdmin={authStatus.isAdmin}
+              onOpenSubPage={setSubPage}
+              showToast={showToast}
+            />
+          );
+        case 'admin_notifications':
+          return <AdminNotificationsPage showToast={showToast} />;
         case 'admin_sos_reports':
           return <AdminSimpleListPage kind="sos_reports" showToast={showToast} />;
         case 'admin_active_meets':
@@ -868,6 +1254,14 @@ function VeloPalApp() {
           );
         case 'admin_settings':
           return <AdminSettingsPage settings={settings} showToast={showToast} />;
+        case 'upi_auto_verify':
+          return (
+            <UpiAutoVerifyPage
+              userProfile={effectiveProfile}
+              settings={settings}
+              showToast={showToast}
+            />
+          );
       }
     }
 
@@ -908,6 +1302,7 @@ function VeloPalApp() {
         return (
           <BookingsPage
             userProfile={effectiveProfile}
+            settings={settings}
             mode={mode}
             showToast={showToast}
             onOpenChat={(bid) => {
@@ -918,6 +1313,8 @@ function VeloPalApp() {
               setTrackingBooking(booking);
               setSubPage('live_tracking');
             }}
+            onOpenEmergencyContact={() => setSubPage('emergency')}
+            onSosCreated={(alert) => setMyActiveSos(alert)}
           />
         );
       case 'chat':
@@ -928,6 +1325,9 @@ function VeloPalApp() {
             activeBookingId={activeChatBookingId}
             onSelectBooking={setActiveChatBookingId}
             showToast={showToast}
+            onStartCall={handleStartCall}
+            onOpenEmergencyContact={() => setSubPage('emergency')}
+            onSosCreated={(alert) => setMyActiveSos(alert)}
           />
         );
       case 'profile':
@@ -1014,35 +1414,73 @@ function VeloPalApp() {
 
       <ToastBanner toast={toast} onDismiss={() => setToast(null)} />
 
-      {myActiveSos && (
-        <ActiveSosScreen
-          alert={myActiveSos}
-          onStopSos={async () => {
-            await updateDoc(doc(db, 'sos_alerts', myActiveSos.id), {
-              status: 'resolved',
-              updatedAt: serverTimestamp(),
-            });
-            showToast('SOS stopped. Glad you are safe!', 'success');
-          }}
-        />
-      )}
+      <CallOverlay
+        call={activeCall}
+        currentUid={effectiveProfile.uid}
+        localStream={localCallStream}
+        remoteStream={remoteCallStream}
+        muted={callMuted}
+        videoOff={callVideoOff}
+        elapsedSeconds={callElapsedSeconds}
+        onAccept={() => {
+          if (activeCall) void handleAcceptCallDoc(activeCall);
+        }}
+        onDecline={() => {
+          void handleDeclineActiveCall();
+        }}
+        onEnd={() => {
+          void handleEndActiveCall();
+        }}
+        onToggleMute={() => {
+          if (callHandleRef.current) {
+            setCallMuted(callHandleRef.current.toggleMute());
+          }
+        }}
+        onToggleVideo={() => {
+          if (callHandleRef.current) {
+            setCallVideoOff(callHandleRef.current.toggleVideo());
+          }
+        }}
+      />
 
-      {authStatus.isAdmin && (
-        <AdminSosOverlay
-          alerts={adminSosAlerts}
-          onAcknowledge={async (id) => {
-            await updateDoc(doc(db, 'sos_alerts', id), { status: 'seen', updatedAt: serverTimestamp() });
-          }}
-          onResolve={async (id, note) => {
-            await updateDoc(doc(db, 'sos_alerts', id), {
-              status: 'resolved',
-              resolvedNote: note,
-              updatedAt: serverTimestamp(),
-            });
-            showToast('SOS alert resolved.', 'success');
-          }}
-        />
-      )}
+      <AnimatePresence>
+        {myActiveSos && (
+          <ActiveSosScreen
+            key={myActiveSos.id}
+            alert={myActiveSos}
+            onStopSos={async () => {
+              stopSosSiren();
+              await updateDoc(doc(db, 'sos_alerts', myActiveSos.id), {
+                status: 'resolved',
+                updatedAt: serverTimestamp(),
+              });
+              showToast('SOS stopped. Glad you are safe!', 'success');
+            }}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {authStatus.isAdmin && (
+          <AdminSosOverlay
+            key="admin-sos-overlay"
+            alerts={adminSosAlerts}
+            onAcknowledge={async (id) => {
+              stopSosSiren();
+              await updateDoc(doc(db, 'sos_alerts', id), { status: 'seen', updatedAt: serverTimestamp() });
+            }}
+            onResolve={async (id, note) => {
+              stopSosSiren();
+              await updateDoc(doc(db, 'sos_alerts', id), {
+                status: 'resolved',
+                resolvedNote: note,
+                updatedAt: serverTimestamp(),
+              });
+              showToast('SOS alert resolved.', 'success');
+            }}
+          />
+        )}
+      </AnimatePresence>
     </>
   );
 }

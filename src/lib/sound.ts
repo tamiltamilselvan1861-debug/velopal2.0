@@ -23,11 +23,31 @@ export const DEFAULT_SOUND_PREFS: SoundPrefs = {
   vibrate: true,
 };
 
+export const ALLOWED_SOUND_TUNES: readonly SoundTuneId[] = ['pop-pop-ding', 'sparkle', 'soft-bell'] as const;
+
 export const SOUND_TUNES: Array<{ id: SoundTuneId; label: string; desc: string; file: string }> = [
   { id: 'pop-pop-ding', label: 'Pop-Pop-Ding', desc: 'Bouncy double pop + bright ding', file: '/sounds/pop-pop-ding.wav' },
   { id: 'sparkle', label: 'Sparkle', desc: 'Soft ascending shimmer chime', file: '/sounds/sparkle.wav' },
   { id: 'soft-bell', label: 'Soft Bell', desc: 'Gentle two-tone bell chime', file: '/sounds/soft-bell.wav' },
 ];
+
+export function normalizeSoundPrefs(raw?: Partial<SoundPrefs> | null): SoundPrefs {
+  const src = raw || {};
+  const tuneCandidate = String(src.tune || DEFAULT_SOUND_PREFS.tune) as SoundTuneId;
+  const tune: SoundTuneId = ALLOWED_SOUND_TUNES.includes(tuneCandidate)
+    ? tuneCandidate
+    : DEFAULT_SOUND_PREFS.tune;
+  const rawVol = Number(src.volume);
+  const volume = Number.isFinite(rawVol)
+    ? Math.round(Math.max(0.1, Math.min(1, rawVol)) * 100) / 100
+    : DEFAULT_SOUND_PREFS.volume;
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_SOUND_PREFS.enabled,
+    volume,
+    tune,
+    vibrate: typeof src.vibrate === 'boolean' ? src.vibrate : DEFAULT_SOUND_PREFS.vibrate,
+  };
+}
 
 let audioCtx: AudioContext | null = null;
 let audioUnlocked = false;
@@ -177,13 +197,14 @@ function playSynthTune(tune: SoundTuneId, volume: number): boolean {
 }
 
 export function previewTune(tune: SoundTuneId, volume = 0.7): void {
+  const safe = normalizeSoundPrefs({ tune, volume });
   void unlockAudio().then(() => {
-    const ok = playSynthTune(tune, volume);
+    const ok = playSynthTune(safe.tune, safe.volume);
     if (!ok) {
-      const found = SOUND_TUNES.find((t) => t.id === tune);
+      const found = SOUND_TUNES.find((t) => t.id === safe.tune);
       if (found && typeof Audio !== 'undefined') {
         const el = new Audio(found.file);
-        el.volume = Math.max(0.05, Math.min(1, volume));
+        el.volume = safe.volume;
         void el.play().catch(() => {});
       }
     }
@@ -275,7 +296,7 @@ export function playNotificationSound(
     playSosSiren();
     return;
   }
-  const s = { ...DEFAULT_SOUND_PREFS, ...(soundPrefs || {}) };
+  const s = normalizeSoundPrefs(soundPrefs);
   const n = { ...DEFAULT_NOTIFICATION_PREFS, ...(notifPrefs || {}) };
 
   if (isInQuietHours(n)) return;
@@ -286,7 +307,7 @@ export function playNotificationSound(
         navigator.vibrate([25, 45, 25]);
       }
     } catch {
-      // ignore
+      // ignore (e.g. iOS Safari does not implement Vibration API)
     }
   }
 
@@ -296,7 +317,7 @@ export function playNotificationSound(
   if (!played && typeof Audio !== 'undefined') {
     const found = SOUND_TUNES.find((t) => t.id === s.tune) || SOUND_TUNES[0];
     const audio = new Audio(found.file);
-    audio.volume = Math.max(0.05, Math.min(1, s.volume));
+    audio.volume = s.volume;
     void audio.play().catch(() => {});
   }
 }

@@ -23,22 +23,111 @@ export const LAST_ACTIVE_THROTTLE_MS = 15 * 60 * 1000; // 15 minutes
 
 export const FUN_NOTIFICATION_MESSAGES = [
   {
-    title: 'Hey! A new partner just joined near you!',
-    body: 'Someone new is waiting to connect!',
-  },
-  {
-    title: 'Your next fun connection might be nearby!',
+    title: 'Yaaru unga inniki VeloPal? Come find out!',
     body: 'Open VeloPal for coffee, city walks & good vibes.',
   },
   {
-    title: 'Someone new is waiting to connect!',
-    body: 'Check out verified pals active around you.',
+    title: "Brooo! Who's your VeloPal today?",
+    body: 'New partners are waiting. Come check them out!',
   },
   {
-    title: 'New partners are joining around your location!',
+    title: 'Hey! New VeloPal partners just joined near you!',
+    body: 'Check out verified pals active around your area.',
+  },
+  {
+    title: 'Your next VeloPal partner might be nearby!',
+    body: 'Someone new is waiting to connect!',
+  },
+  {
+    title: "Come on! Let's make today more fun!",
+    body: 'New partners are joining around your location!',
+  },
+  {
+    title: 'VeloPal has something new for you!',
     body: 'Swing by VeloPal and say hello.',
   },
 ] as const;
+
+export type NotificationCategory =
+  | 'all'
+  | 'unread'
+  | 'bookings'
+  | 'partner'
+  | 'approvals'
+  | 'payments'
+  | 'support'
+  | 'fun';
+
+export function classifyNotificationCategory(n: {
+  type?: string;
+  targetScreen?: string;
+  title?: string;
+  body?: string;
+}): Exclude<NotificationCategory, 'all' | 'unread'> {
+  const t = (n.type || '').toLowerCase();
+  const s = (n.targetScreen || '').toLowerCase();
+  const text = `${n.title || ''} ${n.body || ''}`.toLowerCase();
+
+  if (t === 'support' || t === 'sos' || s === 'support' || s === 'admin_support' || s === 'emergency' || s === 'admin_sos_reports') {
+    return 'support';
+  }
+  if (t === 'approval' || text.includes('approved') || text.includes('rejected') || text.includes('revoked')) {
+    if (t === 'payment' || s === 'partner_wallet') return 'payments';
+    if (t === 'approval' || s === 'partner_verification' || s === 'partner_dashboard' || text.includes('verification') || text.includes('partner')) {
+      return 'approvals';
+    }
+  }
+  if (t === 'payment' || t === 'refund' || s === 'partner_wallet' || s === 'receipts') return 'payments';
+  if (t === 'booking' || t === 'chat' || s === 'bookings' || s === 'chat') return 'bookings';
+  if (t === 'partner' || s === 'partner_dashboard' || s === 'partner_verification') return 'partner';
+  if (t === 'fun' || t === 'system') return 'fun';
+  return 'fun';
+}
+
+export function resolveNotificationRoute(n: {
+  type?: string;
+  targetScreen?: string;
+  targetId?: string;
+}): { tab?: 'home' | 'bookings' | 'chat' | 'profile'; subPage?: string | null; bookingId?: string } {
+  const screen = (n.targetScreen || '').toLowerCase();
+  if (screen === 'bookings') return { tab: 'bookings', subPage: null, bookingId: n.targetId || undefined };
+  if (screen === 'chat') return { tab: 'chat', subPage: null, bookingId: n.targetId || undefined };
+  if (screen === 'support') return { subPage: 'support' };
+  if (screen === 'receipts') return { subPage: 'receipts' };
+  if (screen === 'emergency') return { subPage: 'emergency' };
+  if (screen === 'partner_dashboard') return { subPage: 'partner_dashboard' };
+  if (screen === 'partner_verification') return { subPage: 'partner_verification' };
+  if (screen === 'partner_wallet') return { subPage: 'partner_wallet' };
+  if (screen === 'profile_edit') return { subPage: 'profile_edit' };
+  if (screen === 'settings') return { subPage: 'settings' };
+  if (screen === 'admin_analytics') return { subPage: 'admin_analytics' };
+  if (screen === 'admin_reviews') return { subPage: 'admin_reviews' };
+  if (screen === 'admin_support') return { subPage: 'admin_support' };
+  if (screen === 'admin_qr_history') return { subPage: 'admin_qr_history' };
+  if (screen === 'admin_payments') return { subPage: 'admin_payments' };
+  if (screen === 'admin_refunds') return { subPage: 'admin_refunds' };
+  if (screen === 'admin_sos_reports') return { subPage: 'admin_sos_reports' };
+  if (screen === 'home') return { tab: 'home', subPage: null };
+
+  switch ((n.type || '').toLowerCase()) {
+    case 'support':
+      return { subPage: 'support' };
+    case 'sos':
+      return { subPage: 'emergency' };
+    case 'booking':
+    case 'refund':
+      return { tab: 'bookings', subPage: null, bookingId: n.targetId || undefined };
+    case 'chat':
+      return { tab: 'chat', subPage: null, bookingId: n.targetId || undefined };
+    case 'payment':
+      return { tab: 'bookings', subPage: null, bookingId: n.targetId || undefined };
+    case 'approval':
+    case 'partner':
+      return { tab: 'home', subPage: null };
+    default:
+      return { tab: 'home', subPage: null };
+  }
+}
 
 export const COMEBACK_REMINDER_MESSAGE = {
   title: "Hey! VeloPal misses your visits. Come check what's new!",
@@ -286,7 +375,12 @@ async function emitDeduplicatedSmartNotif(params: {
       userId: params.uid,
       title: params.title,
       body: params.body,
-      type: params.kind === 'nearby' || params.kind === 'location' ? 'partner' : 'system',
+      type:
+        params.kind === 'nearby' || params.kind === 'location'
+          ? 'partner'
+          : params.kind === 'fun'
+          ? 'fun'
+          : 'system',
       targetScreen: 'home',
       targetId: '',
       read: false,
@@ -365,18 +459,19 @@ export function startNearbyPartnerWatcher(params: {
         );
         if (!gate.allowed) return;
 
+        const cityOrDist = partner.city || partner.district || 'your area';
         const copy =
           kind === 'location'
             ? {
                 title: 'New partners are joining around your location!',
                 body:
                   typeof match.distanceKm === 'number'
-                    ? `Your next fun connection might be nearby (~${Math.max(1, Math.round(match.distanceKm))} km away)!`
-                    : 'Your next fun connection might be nearby!',
+                    ? `Your next VeloPal partner might be nearby (~${Math.max(1, Math.round(match.distanceKm))} km away)!`
+                    : 'Your next VeloPal partner might be nearby!',
               }
             : {
-                title: 'Hey! A new partner just joined near you!',
-                body: `Someone new is waiting to connect in ${partner.city || partner.district}!`,
+                title: `${cityOrDist} users! Someone new is available on VeloPal!`,
+                body: `Hey! New VeloPal partners just joined near you in ${cityOrDist}. Come check them out!`,
               };
 
         ledger.count += 1;

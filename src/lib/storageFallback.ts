@@ -52,6 +52,110 @@ export async function uploadImageWithFallback(params: {
   }
 }
 
+export const PROOF_ACCEPT_ATTR = 'image/jpeg,image/png,application/pdf,.jpg,.jpeg,.png,.pdf';
+export const MAX_PROOF_STORAGE_BYTES = 8 * 1024 * 1024; // 8 MB for Firebase Storage
+export const MAX_PROOF_INLINE_PDF_BYTES = 600 * 1024; // ~800 KB base64 (< 1 MB Firestore doc limit)
+
+const ALLOWED_PROOF_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/pdf']);
+
+export function isPdfFile(file: { type?: string; name?: string }): boolean {
+  const mime = (file.type || '').toLowerCase();
+  if (mime === 'application/pdf') return true;
+  return (file.name || '').toLowerCase().endsWith('.pdf');
+}
+
+export function isPdfProofUrl(url?: string, mimeType?: string): boolean {
+  if ((mimeType || '').toLowerCase() === 'application/pdf') return true;
+  if (!url) return false;
+  if (url.startsWith('data:application/pdf')) return true;
+  return /\.pdf(\?|$|#)/i.test(url);
+}
+
+export function isSafeProofUrl(url?: string): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (trimmed.startsWith('https://')) return true;
+  if (trimmed.startsWith('data:image/')) return true;
+  if (trimmed.startsWith('data:application/pdf;base64,')) return true;
+  return false;
+}
+
+export function validateProofFile(file: { type?: string; name?: string; size: number }): {
+  ok: boolean;
+  isPdf: boolean;
+  error?: string;
+} {
+  const mime = (file.type || '').toLowerCase();
+  const ext = (file.name || '').toLowerCase().split('.').pop() || '';
+  const allowedExt = new Set(['jpg', 'jpeg', 'png', 'webp', 'pdf']);
+  const isPdf = isPdfFile(file);
+
+  if (!ALLOWED_PROOF_MIMES.has(mime) && !allowedExt.has(ext)) {
+    return {
+      ok: false,
+      isPdf: false,
+      error: 'Only JPG, PNG, or PDF files are allowed.',
+    };
+  }
+  if (file.size <= 0) {
+    return { ok: false, isPdf, error: 'Selected file is empty.' };
+  }
+  if (file.size > MAX_PROOF_STORAGE_BYTES) {
+    return {
+      ok: false,
+      isPdf,
+      error: 'File is too large. Keep proofs under 8 MB.',
+    };
+  }
+  return { ok: true, isPdf };
+}
+
+/**
+ * Uploads a verification or payment proof supporting JPG, PNG, and PDF.
+ * Images are compressed; PDFs are uploaded raw to Storage with a Spark-plan
+ * inline base64 fallback when Storage is unavailable and size fits inside Firestore.
+ */
+export async function uploadProofFileWithFallback(params: {
+  storagePathBase: string; // e.g. "payments/bookingId/proof" (extension added automatically)
+  file: File;
+  maxDim: number;
+  maxImageBytes: number;
+}): Promise<StoredFileResult> {
+  const check = validateProofFile(params.file);
+  if (!check.ok) {
+    throw new Error(check.error || 'Unsupported proof file.');
+  }
+
+  if (check.isPdf) {
+    const pdfPath = `${params.storagePathBase}.pdf`;
+    try {
+      const fileRef = ref(storage, pdfPath);
+      await uploadBytes(fileRef, params.file, { contentType: 'application/pdf' });
+      const url = await getDownloadURL(fileRef);
+      return { storageType: 'storage', url, mimeType: 'application/pdf' };
+    } catch {
+      if (params.file.size > MAX_PROOF_INLINE_PDF_BYTES) {
+        throw new Error(
+          'PDF upload needs Storage enabled for files over 600 KB. Upload a smaller PDF or a JPG/PNG screenshot.'
+        );
+      }
+      const dataUrl = await blobToBase64(params.file);
+      return {
+        storageType: 'firestore_inline',
+        url: dataUrl,
+        mimeType: 'application/pdf',
+      };
+    }
+  }
+
+  return uploadImageWithFallback({
+    storagePath: `${params.storagePathBase}.jpg`,
+    file: params.file,
+    maxDim: params.maxDim,
+    maxBytes: params.maxImageBytes,
+  });
+}
+
 /**
  * Saves a verification selfie video: tries Storage first; falls back to
  * Firestore chunks (700 KB each) when > 900 KB or Storage unavailable.

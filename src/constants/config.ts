@@ -108,3 +108,35 @@ export const PRIVACY_NOTICE_SECTIONS = [
     body: 'Visible only to the partner and Admin for payouts and name-match checks. Every change is logged (last 5 changes).',
   },
 ];
+
+export const VERIFIED_ACTIVITY_BADGES = [
+  'Board Game Expert',
+  'Coffee Connoisseur',
+  'Museum Buddy',
+  'Foodie Guide',
+  'Movie Buff',
+  'Heritage Explorer',
+  'Language Mentor',
+  'Event Wingmate',
+] as const;
+
+export type VerifiedActivityBadge = (typeof VERIFIED_ACTIVITY_BADGES)[number];
+
+export const BOOKING_TRACKER_STEPS = [
+  { id: 'requested', label: 'Booking Requested', shortLabel: 'Requested' },
+  { id: 'partner_accepted', label: 'Partner Accepted', shortLabel: 'Accepted' },
+  { id: 'confirmed', label: 'Booking Confirmed', shortLabel: 'Confirmed' },
+  { id: 'on_the_way', label: 'Partner On the Way', shortLabel: 'On the Way' },
+  { id: 'service_started', label: 'Service Started', shortLabel: 'Started' },
+  { id: 'completed', label: 'Completed', shortLabel: 'Completed' },
+] as const;
+
+export const SUPPORT_CATEGORIES = [
+  { id: 'payment', label: 'Payment & UTR Verification' },
+  { id: 'booking', label: 'Booking & Schedule Issue' },
+  { id: 'refund', label: 'Cancellation & Refund' },
+  { id: 'safety', label: 'Safety & Conduct Report' },
+  { id: 'verification', label: 'Partner Verification / Profile' },
+  { id: 'technical', label: 'App Bug or Technical Help' },
+] as const;
+

@@ -8,6 +8,17 @@
         "uid": { "type": "string", "maxLength": 128 },
         "displayName": { "type": "string", "maxLength": 80 },
         "photoURL": { "type": "string", "maxLength": 500 },
+        "photoThumb": { "type": "string", "maxLength": 25000 },
+        "phone": { "type": "string", "maxLength": 20 },
+        "phoneHash": { "type": "string", "maxLength": 80 },
+        "dob": { "type": "string", "maxLength": 16 },
+        "gender": { "type": "string", "maxLength": 40 },
+        "bio": { "type": "string", "maxLength": 300 },
+        "languages": { "type": "array", "maxItems": 12, "items": { "type": "string" } },
+        "interests": { "type": "array", "maxItems": 20, "items": { "type": "string" } },
+        "preferredLanguage": { "type": "string", "maxLength": 4 },
+        "emergencyContact": { "type": "object" },
+        "soundPrefs": { "type": "object" },
         "district": { "type": "string", "maxLength": 60 },
         "city": { "type": "string", "maxLength": 60 },
         "is18Confirmed": { "type": "boolean" },
@@ -15,6 +26,7 @@
         "partnerStatus": { "type": "string", "enum": ["not_submitted", "pending", "rejected", "approved"] },
         "verifiedName": { "type": "string", "maxLength": 100 },
         "blocked": { "type": "boolean" },
+        "blockedCallers": { "type": "array", "maxItems": 100, "items": { "type": "string" } },
         "ratingAvg": { "type": "number" },
         "ratingCount": { "type": "number" }
       },
@@ -48,6 +60,8 @@
         "area": { "type": "string", "maxLength": 80 },
         "headline": { "type": "string", "maxLength": 120 },
         "bio": { "type": "string", "maxLength": 600 },
+        "activityBadges": { "type": "array", "maxItems": 6, "items": { "type": "string" } },
+        "verifiedBadges": { "type": "array", "maxItems": 6, "items": { "type": "string" } },
         "available": { "type": "boolean" },
         "approved": { "type": "boolean" },
         "hourlyRate": { "type": "number" }
@@ -87,24 +101,48 @@
         "amount": { "type": "number" },
         "platformFee": { "type": "number" },
         "partnerEarning": { "type": "number" },
+        "fixedFee": { "type": "number" },
+        "commissionPercentApplied": { "type": "number" },
+        "platformFeeEnabledApplied": { "type": "boolean" },
         "status": {
           "type": "string",
           "enum": ["requested", "payment_pending_verification", "payment_failed", "confirmed", "partner_declined", "completed", "cancelled", "disputed"]
-        }
+        },
+        "receiptId": { "type": "string", "maxLength": 64 },
+        "paymentMethod": { "type": "string", "enum": ["gateway_webhook", "gateway_signature", "admin_manual_utr"] },
+        "paymentStatus": { "type": "string", "enum": ["pending_verification", "approved", "rejected", "refund_processing", "refunded"] },
+        "trackerStage": { "type": "string", "enum": ["requested", "partner_accepted", "confirmed", "on_the_way", "service_started", "completed"] },
+        "qrToken": { "type": "string", "maxLength": 32 },
+        "qrVerifiedAt": { "type": "number" },
+        "qrVerifiedBy": { "type": "string", "maxLength": 128 },
+        "partnerCheckedInAt": { "type": "number" },
+        "partnerCheckInVerified": { "type": "boolean" },
+        "partnerCheckInLocationDenied": { "type": "boolean" },
+        "noShowStatus": { "type": "string", "enum": ["none", "no_show_pending", "confirmed_no_show", "exception_approved"] },
+        "partnerExplanation": { "type": "string", "maxLength": 600 },
+        "noShowPenaltyApplied": { "type": "boolean" },
+        "refundProcessed": { "type": "boolean" },
+        "refundTxnRef": { "type": "string", "maxLength": 80 }
       },
       "required": ["id", "customerId", "partnerId", "activity", "date", "startTime", "durationHours", "meetingPlace", "hourlyRate", "amount", "status"]
     },
     "PaymentRecord": {
       "title": "PaymentRecord",
-      "description": "Manual UPI payment proof for admin verification.",
+      "description": "UPI / payment gateway verification record with receipt and idempotent wallet credit flag.",
       "type": "object",
       "properties": {
         "bookingId": { "type": "string", "maxLength": 128 },
         "customerId": { "type": "string", "maxLength": 128 },
         "partnerId": { "type": "string", "maxLength": 128 },
         "amount": { "type": "number" },
-        "utrNumber": { "type": "string", "maxLength": 20 },
-        "status": { "type": "string", "enum": ["pending_verification", "approved", "rejected"] }
+        "utrNumber": { "type": "string", "maxLength": 64 },
+        "gatewayOrderId": { "type": "string", "maxLength": 80 },
+        "gatewayPaymentId": { "type": "string", "maxLength": 80 },
+        "verificationMethod": { "type": "string", "enum": ["gateway_webhook", "gateway_signature", "admin_manual_utr"] },
+        "receiptId": { "type": "string", "maxLength": 64 },
+        "walletCredited": { "type": "boolean" },
+        "refunded": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["pending_verification", "approved", "rejected", "refund_processing", "refunded"] }
       },
       "required": ["bookingId", "customerId", "partnerId", "amount", "status"]
     },
@@ -117,7 +155,9 @@
         "availableBalance": { "type": "number" },
         "pendingBalance": { "type": "number" },
         "totalEarned": { "type": "number" },
-        "frozenBalance": { "type": "number" }
+        "frozenBalance": { "type": "number" },
+        "penaltyDueBalance": { "type": "number" },
+        "totalPenalties": { "type": "number" }
       },
       "required": ["uid", "availableBalance", "pendingBalance", "totalEarned", "frozenBalance"]
     },
@@ -143,18 +183,56 @@
         "customerId": { "type": "string", "maxLength": 128 },
         "partnerId": { "type": "string", "maxLength": 128 },
         "refundAmount": { "type": "number" },
-        "status": { "type": "string", "enum": ["requested", "approved", "refunded", "rejected"] }
+        "refundSource": { "type": "string", "enum": ["customer_cancel", "partner_noshow"] },
+        "refundTxnRef": { "type": "string", "maxLength": 80 },
+        "refundUtr": { "type": "string", "maxLength": 80 },
+        "confirmedTransfer": { "type": "boolean" },
+        "gatewayRefundId": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["requested", "approved", "refund_processing", "refunded", "rejected"] }
       },
       "required": ["bookingId", "customerId", "partnerId", "refundAmount", "status"]
     },
+    "PartnerPenalty": {
+      "title": "PartnerPenalty",
+      "description": "Wallet-only partner attendance penalty and appeal record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "bookingId": { "type": "string", "maxLength": 128 },
+        "partnerId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["applied", "appealed", "waived"] },
+        "appealReason": { "type": "string", "maxLength": 600 }
+      },
+      "required": ["id", "bookingId", "partnerId", "amount", "reason", "status"]
+    },
+    "PlatformAnnouncement": {
+      "title": "PlatformAnnouncement",
+      "description": "Admin-published feature/event/platform announcement broadcasted to opted-in users.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 120 },
+        "body": { "type": "string", "maxLength": 300 },
+        "category": { "type": "string", "enum": ["feature", "event", "announcement", "partner_update"] },
+        "targetDistrict": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["title", "body", "category"]
+    },
     "SosAlert": {
       "title": "SosAlert",
-      "description": "Emergency SOS alert with live GPS telemetry.",
+      "description": "Emergency SOS alert with live GPS telemetry, booking context, and Admin response.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 100 },
         "role": { "type": "string", "enum": ["customer", "partner"] },
+        "bookingId": { "type": "string", "maxLength": 128 },
+        "bookingSummary": { "type": "string", "maxLength": 240 },
+        "emergencyNote": { "type": "string", "maxLength": 300 },
+        "locationShared": { "type": "boolean" },
+        "adminResponse": { "type": "string", "maxLength": 400 },
         "status": { "type": "string", "enum": ["active", "seen", "resolved"] }
       },
       "required": ["userId", "name", "role", "status"]
@@ -196,13 +274,15 @@
     },
     "Review": {
       "title": "Review",
-      "description": "Two-way rating after a completed meet.",
+      "description": "Two-way rating and review after a completed meet.",
       "type": "object",
       "properties": {
         "bookingId": { "type": "string", "maxLength": 128 },
         "fromUid": { "type": "string", "maxLength": 128 },
         "toUid": { "type": "string", "maxLength": 128 },
+        "partnerName": { "type": "string", "maxLength": 80 },
         "rating": { "type": "number" },
+        "tags": { "type": "array", "maxItems": 6, "items": { "type": "string" } },
         "comment": { "type": "string", "maxLength": 500 }
       },
       "required": ["bookingId", "fromUid", "toUid", "rating"]
@@ -225,9 +305,17 @@
       "type": "object",
       "properties": {
         "upiId": { "type": "string", "maxLength": 100 },
+        "payeeName": { "type": "string", "maxLength": 60 },
+        "merchantCode": { "type": "string", "maxLength": 4 },
+        "receiverVpaStatus": { "type": "string", "enum": ["unconfigured", "format_valid_unverified", "verified_merchant", "unsupported"] },
+        "vpaLastError": { "type": "string", "maxLength": 200 },
         "minRate": { "type": "number" },
         "maxRate": { "type": "number" },
-        "commissionPercent": { "type": "number" }
+        "commissionPercent": { "type": "number" },
+        "fixedPlatformFee": { "type": "number" },
+        "platformFeeEnabled": { "type": "boolean" },
+        "noShowGraceMinutes": { "type": "number" },
+        "noShowPenaltyAmount": { "type": "number" }
       },
       "required": ["upiId", "minRate", "maxRate", "commissionPercent"]
     },
@@ -251,28 +339,195 @@
         "source": { "type": "string", "maxLength": 80 }
       },
       "required": ["message", "source"]
+    },
+    "UtrIndex": {
+      "title": "UtrIndex",
+      "description": "Privacy-safe 12-digit UTR uniqueness index without payment proof details.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "bookingId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["uid", "bookingId"]
+    },
+    "PartnerBusySlot": {
+      "title": "PartnerBusySlot",
+      "description": "Privacy-safe partner slot occupancy index with zero customer PII.",
+      "type": "object",
+      "properties": {
+        "partnerId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 20 },
+        "startTime": { "type": "string", "maxLength": 10 },
+        "durationHours": { "type": "number" },
+        "bookingId": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["partnerId", "date", "startTime", "durationHours", "bookingId", "active"]
+    },
+    "PartnerSlotLock": {
+      "title": "PartnerSlotLock",
+      "description": "Atomic 30-minute partner slot lock preventing concurrent double-bookings (zero customer PII).",
+      "type": "object",
+      "properties": {
+        "partnerId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 20 },
+        "slotTime": { "type": "string", "maxLength": 10 },
+        "bookingId": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["partnerId", "date", "slotTime", "bookingId", "active"]
+    },
+    "ReceiptRecord": {
+      "title": "ReceiptRecord",
+      "description": "Official payment receipt generated upon verified booking payment.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "bookingId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 80 },
+        "partnerId": { "type": "string", "maxLength": 128 },
+        "partnerName": { "type": "string", "maxLength": 80 },
+        "activity": { "type": "string", "maxLength": 40 },
+        "outingDate": { "type": "string", "maxLength": 20 },
+        "outingStartTime": { "type": "string", "maxLength": 10 },
+        "durationHours": { "type": "number" },
+        "meetingPlace": { "type": "string", "maxLength": 200 },
+        "city": { "type": "string", "maxLength": 60 },
+        "district": { "type": "string", "maxLength": 60 },
+        "amount": { "type": "number" },
+        "platformFee": { "type": "number" },
+        "partnerEarning": { "type": "number" },
+        "paymentStatus": { "type": "string", "enum": ["PAID", "REFUNDED"] },
+        "transactionRef": { "type": "string", "maxLength": 80 },
+        "verificationMethod": { "type": "string", "enum": ["gateway_webhook", "gateway_signature", "admin_manual_utr"] },
+        "upiIdUsed": { "type": "string", "maxLength": 100 },
+        "issuedAtIso": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "bookingId", "customerId", "partnerId", "amount", "platformFee", "partnerEarning", "paymentStatus", "issuedAtIso"]
+    },
+    "CallSession": {
+      "title": "CallSession",
+      "description": "WebRTC voice/video call signaling session restricted to confirmed booking participants.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "bookingId": { "type": "string", "maxLength": 128 },
+        "callerId": { "type": "string", "maxLength": 128 },
+        "callerName": { "type": "string", "maxLength": 80 },
+        "calleeId": { "type": "string", "maxLength": 128 },
+        "calleeName": { "type": "string", "maxLength": 80 },
+        "type": { "type": "string", "enum": ["audio", "video"] },
+        "status": { "type": "string", "enum": ["ringing", "active", "ended", "declined", "missed", "cancelled"] },
+        "durationSeconds": { "type": "number" }
+      },
+      "required": ["id", "bookingId", "callerId", "calleeId", "type", "status"]
+    },
+    "IceCandidate": {
+      "title": "IceCandidate",
+      "description": "WebRTC ICE candidate exchanged between call participants.",
+      "type": "object",
+      "properties": {
+        "candidate": { "type": "string" },
+        "sdpMid": { "type": "string" },
+        "sdpMLineIndex": { "type": "number" }
+      }
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Customer/partner support ticket with issue category, attachment, status lifecycle, and Admin responses.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 80 },
+        "userRole": { "type": "string", "enum": ["customer", "partner"] },
+        "category": { "type": "string", "enum": ["payment", "booking", "refund", "safety", "verification", "technical"] },
+        "subject": { "type": "string", "maxLength": 160 },
+        "bookingId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["open", "in_progress", "resolved", "closed"] },
+        "lastMessagePreview": { "type": "string", "maxLength": 240 }
+      },
+      "required": ["id", "userId", "userName", "category", "subject", "status"]
+    },
+    "SupportMessage": {
+      "title": "SupportMessage",
+      "description": "Threaded support message inside support_tickets/{ticketId}/messages.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ticketId": { "type": "string", "maxLength": 128 },
+        "senderId": { "type": "string", "maxLength": 128 },
+        "senderRole": { "type": "string", "enum": ["user", "admin"] },
+        "text": { "type": "string", "maxLength": 1200 }
+      },
+      "required": ["ticketId", "senderId", "senderRole", "text"]
+    },
+    "QrVerificationRecord": {
+      "title": "QrVerificationRecord",
+      "description": "Immutable single-use QR booking check-in audit record.",
+      "type": "object",
+      "properties": {
+        "bookingId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "partnerId": { "type": "string", "maxLength": 128 },
+        "qrToken": { "type": "string", "maxLength": 32 },
+        "verifiedBy": { "type": "string", "maxLength": 128 },
+        "verifiedAtMs": { "type": "number" },
+        "method": { "type": "string", "enum": ["camera", "image", "manual"] }
+      },
+      "required": ["bookingId", "customerId", "partnerId", "qrToken", "verifiedBy", "verifiedAtMs"]
+    },
+    "AdminProfileActivityEvent": {
+      "title": "AdminProfileActivityEvent",
+      "description": "Real-time deduplicated admin operational and member activity feed event.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "eventType": { "type": "string" },
+        "title": { "type": "string", "maxLength": 120 },
+        "summary": { "type": "string", "maxLength": 240 },
+        "locationPermitted": { "type": "boolean" },
+        "dedupKey": { "type": "string", "maxLength": 128 },
+        "read": { "type": "boolean" }
+      },
+      "required": ["userId", "displayName", "eventType", "title", "summary", "locationPermitted", "dedupKey", "read"]
     }
   },
   "firestore": {
     "/users/{uid}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Non-PII user profiles" },
     "/users/{uid}/private/{docId}": { "schema": { "$ref": "#/entities/UserPrivateInfo" }, "description": "Private PII & payout UPI" },
+    "/utr_index/{utrNumber}": { "schema": { "$ref": "#/entities/UtrIndex" }, "description": "Privacy-safe UTR deduplication index" },
+    "/partner_busy_slots/{slotId}": { "schema": { "$ref": "#/entities/PartnerBusySlot" }, "description": "Privacy-safe partner busy-slot index" },
+    "/partner_slot_locks/{lockId}": { "schema": { "$ref": "#/entities/PartnerSlotLock" }, "description": "Atomic 30-minute partner slot locks" },
     "/partners/{uid}": { "schema": { "$ref": "#/entities/PartnerListing" }, "description": "Public approved partner listings" },
     "/partner_photos/{uid}": { "schema": { "$ref": "#/entities/PartnerListing" }, "description": "Dedicated partner portrait doc (600x600)" },
     "/partner_verifications/{uid}": { "schema": { "$ref": "#/entities/PartnerVerification" }, "description": "Private KYC verification records" },
     "/partner_verifications/{uid}/video_chunks/{chunkId}": { "schema": { "$ref": "#/entities/PartnerVerification" }, "description": "Chunked liveness video blobs" },
     "/bookings/{bookingId}": { "schema": { "$ref": "#/entities/Booking" }, "description": "Bookings with immutable price snapshot" },
-    "/payments/{bookingId}": { "schema": { "$ref": "#/entities/PaymentRecord" }, "description": "UPI payment proof records" },
+    "/payments/{bookingId}": { "schema": { "$ref": "#/entities/PaymentRecord" }, "description": "UPI & payment gateway verification records" },
+    "/receipts/{receiptId}": { "schema": { "$ref": "#/entities/ReceiptRecord" }, "description": "Official downloadable booking payment receipts" },
     "/wallets/{uid}": { "schema": { "$ref": "#/entities/Wallet" }, "description": "Partner wallets (admin write only)" },
     "/payout_requests/{payoutId}": { "schema": { "$ref": "#/entities/PayoutRequest" }, "description": "Partner payout requests" },
     "/refunds/{refundId}": { "schema": { "$ref": "#/entities/RefundRecord" }, "description": "Refund tracking records" },
     "/sos_alerts/{alertId}": { "schema": { "$ref": "#/entities/SosAlert" }, "description": "Live emergency SOS alerts" },
     "/live_trips/{bookingId}": { "schema": { "$ref": "#/entities/LiveTrip" }, "description": "Active live trip coordinates" },
     "/notifications/{notifId}": { "schema": { "$ref": "#/entities/AppNotification" }, "description": "User notifications" },
-    "/bookings/{bookingId}/messages/{messageId}": { "schema": { "$ref": "#/entities/ChatMessage" }, "description": "Confirmed booking chat messages" },
+    "/bookings/{bookingId}/messages/{messageId}": { "schema": { "$ref": "#/entities/ChatMessage" }, "description": "Booking chat & idempotent system timeline messages" },
+    "/calls/{callId}": { "schema": { "$ref": "#/entities/CallSession" }, "description": "WebRTC call signaling sessions" },
+    "/calls/{callId}/offerCandidates/{candidateId}": { "schema": { "$ref": "#/entities/IceCandidate" }, "description": "Caller ICE candidates" },
+    "/calls/{callId}/answerCandidates/{candidateId}": { "schema": { "$ref": "#/entities/IceCandidate" }, "description": "Callee ICE candidates" },
     "/reviews/{reviewId}": { "schema": { "$ref": "#/entities/Review" }, "description": "Post-meet two-way reviews" },
     "/reports/{reportId}": { "schema": { "$ref": "#/entities/SafetyReport" }, "description": "Safety reports" },
+    "/support_tickets/{ticketId}": { "schema": { "$ref": "#/entities/SupportTicket" }, "description": "Customer & partner support tickets" },
+    "/support_tickets/{ticketId}/messages/{messageId}": { "schema": { "$ref": "#/entities/SupportMessage" }, "description": "Threaded support ticket messages" },
+    "/qr_verifications/{bookingId}": { "schema": { "$ref": "#/entities/QrVerificationRecord" }, "description": "Single-use booking QR verification audit log" },
     "/settings/{settingId}": { "schema": { "$ref": "#/entities/AppSettings" }, "description": "Platform settings" },
     "/notify_requests/{requestId}": { "schema": { "$ref": "#/entities/NotifyRequest" }, "description": "City availability alert requests" },
+    "/partner_penalties/{penaltyId}": { "schema": { "$ref": "#/entities/PartnerPenalty" }, "description": "Partner wallet-only attendance penalties and appeals" },
+    "/announcements/{announcementId}": { "schema": { "$ref": "#/entities/PlatformAnnouncement" }, "description": "Admin announcements broadcasted to opted-in users" },
+    "/admin_profile_activity/{eventId}": { "schema": { "$ref": "#/entities/AdminProfileActivityEvent" }, "description": "Real-time admin activity and monitoring feed" },
     "/error_logs/{logId}": { "schema": { "$ref": "#/entities/ErrorLog" }, "description": "Sanitized client error logs" }
   }
 }

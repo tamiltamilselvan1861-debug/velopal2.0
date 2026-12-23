@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
 import {
   Phone,
   Siren,
@@ -44,7 +45,13 @@ export const ActiveSosScreen: React.FC<{
       : 'Sent — awaiting Admin';
 
   return (
-    <div className="fixed inset-0 z-[80] bg-gradient-to-br from-red-700 via-rose-800 to-red-950 text-white p-5 overflow-y-auto flex flex-col justify-between">
+    <motion.div
+      initial={{ opacity: 0, scale: 0.96, y: 20 }}
+      animate={{ opacity: 1, scale: 1, y: 0 }}
+      exit={{ opacity: 0, scale: 0.97, y: 16 }}
+      transition={{ type: 'spring', stiffness: 360, damping: 30, mass: 0.85 }}
+      className="fixed inset-0 z-[80] bg-gradient-to-br from-red-700 via-rose-800 to-red-950 text-white p-5 overflow-y-auto flex flex-col justify-between"
+    >
       <div className="max-w-lg mx-auto w-full flex flex-col gap-5 py-4">
         <div className="flex items-center gap-3">
           <div className="w-14 h-14 rounded-2xl bg-white/20 flex items-center justify-center shrink-0">
@@ -72,6 +79,12 @@ export const ActiveSosScreen: React.FC<{
               </span>
             )}
           </div>
+          {alert.adminResponse && (
+            <div className="mt-3 rounded-2xl bg-emerald-500/25 border border-emerald-200/50 p-3 text-xs">
+              <p className="font-extrabold uppercase tracking-wider text-emerald-100">Admin Safety Desk Response</p>
+              <p className="mt-1 font-semibold text-white">{alert.adminResponse}</p>
+            </div>
+          )}
         </GlassPanel>
 
         <a
@@ -108,7 +121,7 @@ export const ActiveSosScreen: React.FC<{
           }}
         />
       </div>
-    </div>
+    </motion.div>
   );
 };
 
@@ -154,39 +167,48 @@ export const AdminSosOverlay: React.FC<{
     };
   }, [alerts.length, audioUnlocked]);
 
-  if (alerts.length === 0) return null;
-
   const active = alerts[0];
-  const hasGps = active.lat != null && active.lng != null;
-  const stale = active.lastLocationAt ? nowMs - active.lastLocationAt > 60_000 : false;
-  const mapsUrl = hasGps ? `https://maps.google.com/?q=${active.lat},${active.lng}` : '#';
-
-  if (minimized) {
-    return (
-      <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[90] w-[calc(100%-32px)] max-w-md">
-        <button
-          type="button"
-          onClick={() => setMinimized(false)}
-          className="relative overflow-hidden w-full min-h-[48px] rounded-full bg-gradient-to-r from-red-600 via-rose-600 to-red-700 border border-red-200/70 text-white px-4 py-3 font-extrabold text-sm shadow-[0_14px_38px_-6px_rgba(239,68,68,0.85)] flex items-center justify-between cursor-pointer glass-focus"
-        >
-          <span aria-hidden="true" className="sos-glow-pulse pointer-events-none absolute inset-0 rounded-full bg-red-400/25" />
-          <span className="relative z-10 flex items-center gap-2">
-            <Siren size={20} weight="duotone" />
-            {alerts.length} Active SOS — Tap to open
-          </span>
-          <span className="relative z-10 underline text-xs">Expand</span>
-        </button>
-      </div>
-    );
-  }
+  const hasGps = Boolean(active && active.lat != null && active.lng != null);
+  const stale = Boolean(active?.lastLocationAt && nowMs - active.lastLocationAt > 60_000);
+  const mapsUrl = hasGps && active ? `https://maps.google.com/?q=${active.lat},${active.lng}` : '#';
 
   return (
-    <div
-      role="alertdialog"
-      aria-modal="true"
-      aria-label="Emergency SOS Alert"
-      className="fixed inset-0 z-[95] bg-red-950/92 text-white p-4 overflow-y-auto"
-    >
+    <AnimatePresence mode="wait">
+      {alerts.length > 0 && minimized && (
+        <motion.div
+          key="sos-minimized"
+          initial={{ opacity: 0, y: -24, scale: 0.92 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: -18, scale: 0.94 }}
+          transition={{ type: 'spring', stiffness: 400, damping: 30 }}
+          className="fixed top-20 left-1/2 -translate-x-1/2 z-[90] w-[calc(100%-32px)] max-w-md"
+        >
+          <button
+            type="button"
+            onClick={() => setMinimized(false)}
+            className="relative overflow-hidden w-full min-h-[48px] rounded-full bg-gradient-to-r from-red-600 via-rose-600 to-red-700 border border-red-200/70 text-white px-4 py-3 font-extrabold text-sm shadow-[0_14px_38px_-6px_rgba(239,68,68,0.85)] flex items-center justify-between cursor-pointer glass-focus"
+          >
+            <span aria-hidden="true" className="sos-glow-pulse pointer-events-none absolute inset-0 rounded-full bg-red-400/25" />
+            <span className="relative z-10 flex items-center gap-2">
+              <Siren size={20} weight="duotone" />
+              {alerts.length} Active SOS — Tap to open
+            </span>
+            <span className="relative z-10 underline text-xs">Expand</span>
+          </button>
+        </motion.div>
+      )}
+      {alerts.length > 0 && active && !minimized && (
+        <motion.div
+          key="sos-fullscreen"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="Emergency SOS Alert"
+          initial={{ opacity: 0, scale: 0.96, y: 18 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          exit={{ opacity: 0, scale: 0.97, y: 14 }}
+          transition={{ type: 'spring', stiffness: 360, damping: 30, mass: 0.85 }}
+          className="fixed inset-0 z-[95] bg-red-950/92 text-white p-4 overflow-y-auto"
+        >
       {/* Pulsing red emergency perimeter glow (opacity/transform only, zero delay) */}
       <div
         aria-hidden="true"
@@ -261,9 +283,14 @@ export const AdminSosOverlay: React.FC<{
             </div>
           </div>
 
-          {active.bookingSummary && (
+          {(active.bookingSummary || active.bookingId) && (
             <p className="text-xs font-medium text-red-50 bg-black/25 rounded-2xl px-3 py-2">
-              Booking: {active.bookingSummary}
+              {active.bookingSummary || `Booking #${active.bookingId}`}
+            </p>
+          )}
+          {active.emergencyNote && (
+            <p className="text-xs font-semibold text-amber-100 bg-rose-500/25 border border-rose-200/35 rounded-2xl px-3 py-2">
+              Member note: {active.emergencyNote}
             </p>
           )}
 
@@ -363,6 +390,8 @@ export const AdminSosOverlay: React.FC<{
           <span>Multiple SOS alerts stack in order of creation.</span>
         </div>
       </div>
-    </div>
+    </motion.div>
+      )}
+    </AnimatePresence>
   );
 };

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'velopal-pwa-v1';
+const CACHE_NAME = 'velopal-pwa-v2';
 const APP_SHELL = [
   '/',
   '/manifest.json',
@@ -87,7 +87,7 @@ self.addEventListener('push', (event) => {
     vibrate: isSos ? [300, 120, 300, 120, 400] : [60, 40, 60],
     data: {
       url: data.url || '/',
-      targetScreen: data.targetScreen || (isSos ? 'admin_sos_reports' : 'notifications'),
+      targetScreen: data.targetScreen || (isSos ? 'admin_sos_reports' : type === 'support' ? 'support' : 'notifications'),
       targetId: data.targetId || '',
       type,
     },

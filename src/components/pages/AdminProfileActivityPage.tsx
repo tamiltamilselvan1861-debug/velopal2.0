@@ -13,6 +13,14 @@ import {
   UserCircle,
   UserPlus,
   PencilSimpleLine,
+  IdentificationCard,
+  CalendarCheck,
+  CurrencyInr,
+  Lifebuoy,
+  Siren,
+  Wallet,
+  ArrowCounterClockwise,
+  ArrowRight,
 } from '@phosphor-icons/react';
 import {
   collection,
@@ -25,12 +33,13 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
-import { formatActivityDateTime, normalizeStringArray } from '../../lib/profileActivity';
+import { formatActivityDateTime, normalizeStringArray, resolveAdminActivitySubPage } from '../../lib/profileActivity';
 import { computeProfileCompleteness, sanitizeErrorMessage } from '../../utils/logic';
 import type {
   AdminProfileActivityEvent,
   PartnerListing,
   ProfileActivityEventType,
+  SubPage,
   UserProfile,
 } from '../../types';
 import { BottomSheet } from '../glass/GlassUI';
@@ -45,7 +54,7 @@ import {
   StatusChip,
 } from '../glass/AdminPrimitives';
 
-type ActivityFilter = 'all' | 'unread' | 'created' | 'updates' | 'photo' | 'safety';
+type ActivityFilter = 'all' | 'unread' | 'created' | 'updates' | 'bookings' | 'payments' | 'support' | 'photo' | 'safety';
 
 const EVENT_ICON: Record<ProfileActivityEventType, React.ReactNode> = {
   profile_created: <UserPlus size={18} weight="duotone" />,
@@ -55,6 +64,17 @@ const EVENT_ICON: Record<ProfileActivityEventType, React.ReactNode> = {
   languages_updated: <Translate size={18} weight="duotone" />,
   interests_updated: <Sparkle size={18} weight="duotone" />,
   emergency_updated: <PhoneCall size={18} weight="duotone" />,
+  partner_application: <IdentificationCard size={18} weight="duotone" />,
+  partner_profile_edited: <IdentificationCard size={18} weight="duotone" />,
+  booking_created: <CalendarCheck size={18} weight="duotone" />,
+  booking_status: <CalendarCheck size={18} weight="duotone" />,
+  booking_cancelled: <CalendarCheck size={18} weight="duotone" />,
+  payment_submitted: <CurrencyInr size={18} weight="duotone" />,
+  payment_verified: <CurrencyInr size={18} weight="duotone" />,
+  payout_requested: <Wallet size={18} weight="duotone" />,
+  refund_requested: <ArrowCounterClockwise size={18} weight="duotone" />,
+  support_created: <Lifebuoy size={18} weight="duotone" />,
+  sos_submitted: <Siren size={18} weight="duotone" />,
 };
 
 const EVENT_TONE: Record<ProfileActivityEventType, 'approved' | 'pending' | 'rejected' | 'neutral'> = {
@@ -65,6 +85,17 @@ const EVENT_TONE: Record<ProfileActivityEventType, 'approved' | 'pending' | 'rej
   languages_updated: 'neutral',
   interests_updated: 'neutral',
   emergency_updated: 'rejected',
+  partner_application: 'pending',
+  partner_profile_edited: 'pending',
+  booking_created: 'approved',
+  booking_status: 'pending',
+  booking_cancelled: 'rejected',
+  payment_submitted: 'pending',
+  payment_verified: 'approved',
+  payout_requested: 'pending',
+  refund_requested: 'rejected',
+  support_created: 'pending',
+  sos_submitted: 'rejected',
 };
 
 const EVENT_SHORT_LABEL: Record<ProfileActivityEventType, string> = {
@@ -75,6 +106,17 @@ const EVENT_SHORT_LABEL: Record<ProfileActivityEventType, string> = {
   languages_updated: 'Languages',
   interests_updated: 'Interests',
   emergency_updated: 'Emergency',
+  partner_application: 'KYC Proof',
+  partner_profile_edited: 'Partner Edit',
+  booking_created: 'Booking',
+  booking_status: 'Status',
+  booking_cancelled: 'Cancelled',
+  payment_submitted: 'Payment',
+  payment_verified: 'Verified',
+  payout_requested: 'Payout',
+  refund_requested: 'Refund',
+  support_created: 'Support',
+  sos_submitted: 'SOS',
 };
 
 function isSafeImageSrc(url?: string): boolean {
@@ -84,8 +126,9 @@ function isSafeImageSrc(url?: string): boolean {
 
 export const AdminProfileActivityPage: React.FC<{
   isAuthorizedAdmin: boolean;
+  onOpenSubPage?: (page: SubPage) => void;
   showToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
-}> = ({ isAuthorizedAdmin, showToast }) => {
+}> = ({ isAuthorizedAdmin, onOpenSubPage, showToast }) => {
   const [events, setEvents] = useState<AdminProfileActivityEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -127,12 +170,20 @@ export const AdminProfileActivityPage: React.FC<{
       if (filter === 'created' && e.eventType !== 'profile_created') return false;
       if (
         filter === 'updates' &&
-        !['profile_updated', 'profile_completed', 'languages_updated', 'interests_updated'].includes(e.eventType)
+        !['profile_updated', 'profile_completed', 'languages_updated', 'interests_updated', 'partner_profile_edited'].includes(e.eventType)
       ) {
         return false;
       }
+      if (filter === 'bookings' && !['booking_created', 'booking_status', 'booking_cancelled'].includes(e.eventType)) return false;
+      if (
+        filter === 'payments' &&
+        !['payment_submitted', 'payment_verified', 'payout_requested', 'refund_requested', 'partner_application'].includes(e.eventType)
+      ) {
+        return false;
+      }
+      if (filter === 'support' && e.eventType !== 'support_created') return false;
       if (filter === 'photo' && e.eventType !== 'photo_changed') return false;
-      if (filter === 'safety' && e.eventType !== 'emergency_updated') return false;
+      if (filter === 'safety' && !['emergency_updated', 'sos_submitted'].includes(e.eventType)) return false;
       if (!q) return true;
       return `${e.displayName} ${e.userId} ${e.city || ''} ${e.district || ''} ${e.title} ${e.summary}`
         .toLowerCase()
@@ -291,11 +342,28 @@ export const AdminProfileActivityPage: React.FC<{
             id: 'updates',
             label: 'Updates',
             count: events.filter((e) =>
-              ['profile_updated', 'profile_completed', 'languages_updated', 'interests_updated'].includes(e.eventType)
+              ['profile_updated', 'profile_completed', 'languages_updated', 'interests_updated', 'partner_profile_edited'].includes(e.eventType)
             ).length,
           },
+          {
+            id: 'bookings',
+            label: 'Bookings',
+            count: events.filter((e) => ['booking_created', 'booking_status', 'booking_cancelled'].includes(e.eventType)).length,
+          },
+          {
+            id: 'payments',
+            label: 'Money & KYC',
+            count: events.filter((e) =>
+              ['payment_submitted', 'payment_verified', 'payout_requested', 'refund_requested', 'partner_application'].includes(e.eventType)
+            ).length,
+          },
+          { id: 'support', label: 'Support', count: events.filter((e) => e.eventType === 'support_created').length },
           { id: 'photo', label: 'Photo', count: events.filter((e) => e.eventType === 'photo_changed').length },
-          { id: 'safety', label: 'Safety', count: events.filter((e) => e.eventType === 'emergency_updated').length },
+          {
+            id: 'safety',
+            label: 'Safety & SOS',
+            count: events.filter((e) => ['emergency_updated', 'sos_submitted'].includes(e.eventType)).length,
+          },
         ]}
       />
 
@@ -561,9 +629,24 @@ export const AdminProfileActivityPage: React.FC<{
               )}
             </div>
 
-            <GlassButton fullWidth variant="secondary" onClick={() => setSelectedEvent(null)}>
-              <UserCircle size={16} weight="duotone" /> Close profile
-            </GlassButton>
+            <div className="flex flex-col sm:flex-row gap-2">
+              {onOpenSubPage && (
+                <GlassButton
+                  fullWidth
+                  gradient="indigo-cyan"
+                  onClick={() => {
+                    const target = resolveAdminActivitySubPage(selectedEvent.eventType);
+                    setSelectedEvent(null);
+                    onOpenSubPage(target);
+                  }}
+                >
+                  Open queue screen <ArrowRight size={15} weight="bold" />
+                </GlassButton>
+              )}
+              <GlassButton fullWidth variant="secondary" onClick={() => setSelectedEvent(null)}>
+                <UserCircle size={16} weight="duotone" /> Close profile
+              </GlassButton>
+            </div>
           </div>
         )}
       </BottomSheet>

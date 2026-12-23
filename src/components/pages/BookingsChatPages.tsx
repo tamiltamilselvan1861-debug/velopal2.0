@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import confetti from 'canvas-confetti';
 import {
   CalendarCheck,
@@ -10,6 +10,15 @@ import {
   NavigationArrow,
   CheckCircle,
   XCircle,
+  UploadSimple,
+  CurrencyInr,
+  DownloadSimple,
+  PhoneCall,
+  VideoCamera,
+  Prohibit,
+  ArrowSquareOut,
+  QrCode,
+  Siren,
 } from '@phosphor-icons/react';
 import {
   collection,
@@ -18,20 +27,66 @@ import {
   limit,
   onSnapshot,
   doc,
+  getDoc,
   updateDoc,
   addDoc,
   setDoc,
   orderBy,
+  arrayUnion,
+  arrayRemove,
   serverTimestamp,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
-import type { Booking, ChatMessage, LiveTrip, UserMode, UserProfile } from '../../types';
+import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { releaseBookingSlots } from '../../lib/bookingSlots';
+import { emitAdminEvent } from '../../lib/profileActivity';
+import { emitBookingSystemMessage } from '../../lib/autoMessages';
+import { buildReceiptFromBooking, downloadReceiptPdf } from '../../lib/receiptPdf';
 import {
+  PROOF_ACCEPT_ATTR,
+  uploadProofFileWithFallback,
+  validateProofFile,
+} from '../../lib/storageFallback';
+import {
+  buildValidatedUpiLink,
+  clearPendingUpiSession,
+  detectUpiEnvironment,
+  generateUpiQrDataUrl,
+  observeUpiAppLaunch,
+  openUpiDeepLink,
+  readPendingUpiSession,
+  type UpiLaunchOutcome,
+} from '../../lib/upi';
+import { UpiAppPicker } from '../payments/UpiAppPicker';
+import { PAYMENT_SUBMISSIONS_LIMIT } from '../../constants/config';
+import type {
+  AppSettings,
+  Booking,
+  CallType,
+  ChatMessage,
+  LiveTrip,
+  PaymentRecord,
+  Review,
+  SosAlert,
+  UserMode,
+  UserProfile,
+} from '../../types';
+import {
+  buildReviewDocId,
   calculateRefundTier,
+  canLeaveBookingReview,
+  canUsersInitiateCall,
+  deriveBookingTrackerStage,
+  evaluatePartnerCheckIn,
   formatINR,
+  getPaymentStatusDisplay,
+  getTrackerStageIndex,
   haversineDistanceMeters,
+  isCallerBlocked,
+  isValidUtr,
+  REVIEW_HIGHLIGHT_TAGS,
   sanitizeChatMessage,
   sanitizeErrorMessage,
+  validateMerchantUpiId,
 } from '../../utils/logic';
 import {
   BottomSheet,
@@ -42,25 +97,109 @@ import {
   VerifiedTick,
 } from '../glass/GlassUI';
 import { GlassButton } from '../glass/GlassButton';
-import { ShareBloom } from '../glass/SpecialButtons';
+import { LiquidCopy, ShareBloom } from '../glass/SpecialButtons';
 import { LiveMap } from '../maps/LiveMap';
+import { BookingTracker } from '../bookings/BookingTracker';
+import { CustomerQrPassSheet, PartnerQrScannerSheet } from '../bookings/BookingQrModal';
+import { EmergencyHelpSheet } from '../sos/EmergencyHelpSheet';
 
 export const BookingsPage: React.FC<{
   userProfile: UserProfile;
+  settings: AppSettings;
   mode: UserMode;
   showToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   onOpenChat: (bookingId: string) => void;
   onOpenTracking: (booking: Booking) => void;
-}> = ({ userProfile, mode, showToast, onOpenChat, onOpenTracking }) => {
+  onOpenEmergencyContact?: () => void;
+  onSosCreated?: (alert: SosAlert) => void;
+}> = ({
+  userProfile,
+  settings,
+  mode,
+  showToast,
+  onOpenChat,
+  onOpenTracking,
+  onOpenEmergencyContact,
+  onSosCreated,
+}) => {
   const [bookings, setBookings] = useState<Booking[]>([]);
+  const [paymentsByBooking, setPaymentsByBooking] = useState<Record<string, PaymentRecord>>({});
   const [loading, setLoading] = useState(true);
+  const [myReviewsByBooking, setMyReviewsByBooking] = useState<Record<string, Review>>({});
   const [reviewBooking, setReviewBooking] = useState<Booking | null>(null);
   const [rating, setRating] = useState(5);
+  const [reviewTags, setReviewTags] = useState<string[]>([]);
   const [comment, setComment] = useState('');
   const [reportBooking, setReportBooking] = useState<Booking | null>(null);
   const [reportReason, setReportReason] = useState('');
+  const [explainBooking, setExplainBooking] = useState<Booking | null>(null);
+  const [explainText, setExplainText] = useState('');
+  const [cancelBooking, setCancelBooking] = useState<Booking | null>(null);
+  const [cancelPreset, setCancelPreset] = useState('Schedule changed');
+  const [cancelReason, setCancelReason] = useState('');
+  const [qrCustomerBooking, setQrCustomerBooking] = useState<Booking | null>(null);
+  const [qrPartnerBooking, setQrPartnerBooking] = useState<Booking | null>(null);
+  const [emergencyBooking, setEmergencyBooking] = useState<Booking | null>(null);
   const [busyBookingId, setBusyBookingId] = useState<string | null>(null);
   const [modalBusy, setModalBusy] = useState(false);
+  const [payBooking, setPayBooking] = useState<Booking | null>(null);
+  const [payQrUrl, setPayQrUrl] = useState('');
+  const [payUpiLink, setPayUpiLink] = useState('');
+  const [payUpiError, setPayUpiError] = useState('');
+  const [payUpiAdvisory, setPayUpiAdvisory] = useState('');
+  const [payUtr, setPayUtr] = useState('');
+  const [payFile, setPayFile] = useState<File | null>(null);
+  const [payState, setPayState] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
+  const [payOutcome, setPayOutcome] = useState<UpiLaunchOutcome>('idle');
+  const [payAppLabel, setPayAppLabel] = useState('UPI app');
+  const payUtrInputRef = useRef<HTMLInputElement | null>(null);
+  const payCleanupRef = useRef<(() => void) | null>(null);
+  const restoredPendingRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      payCleanupRef.current?.();
+      payCleanupRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!payBooking) return;
+    let active = true;
+    generateUpiQrDataUrl({
+      upiId: settings.upiId,
+      payeeName: settings.payeeName || 'VeloPal',
+      amount: payBooking.amount,
+      note: `VeloPal ${payBooking.id}`,
+      reference: payBooking.id,
+      merchantCode: settings.merchantCode,
+      receiverVpaStatus: settings.receiverVpaStatus,
+      vpaLastError: settings.vpaLastError,
+    }).then((res) => {
+      if (!active) return;
+      if (res.ok && res.link) {
+        setPayUpiError('');
+        setPayUpiAdvisory(res.advisory || '');
+        setPayUpiLink(res.link);
+        setPayQrUrl(res.qrDataUrl || '');
+      } else {
+        setPayUpiLink('');
+        setPayQrUrl('');
+        setPayUpiAdvisory('');
+        setPayUpiError(res.error || 'Receiver UPI VPA is unavailable.');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [
+    payBooking,
+    settings.upiId,
+    settings.payeeName,
+    settings.merchantCode,
+    settings.receiverVpaStatus,
+    settings.vpaLastError,
+  ]);
 
   useEffect(() => {
     setLoading(true);
@@ -77,6 +216,26 @@ export const BookingsPage: React.FC<{
         list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
         setBookings(list);
         setLoading(false);
+
+        // Return-to-VeloPal recovery: if the browser reloaded after switching to a UPI app, re-open that booking's proof sheet
+        if (mode === 'customer' && !restoredPendingRef.current) {
+          const pending = readPendingUpiSession();
+          if (pending) {
+            const match = list.find(
+              (b) =>
+                b.id === pending.bookingId &&
+                (b.status === 'requested' || b.status === 'payment_failed')
+            );
+            restoredPendingRef.current = true;
+            if (match) {
+              setPayBooking(match);
+              setPayOutcome('returned');
+              setPayAppLabel(pending.appLabel);
+            } else {
+              clearPendingUpiSession();
+            }
+          }
+        }
 
         // One-time confetti burst when customer sees a booking transition to confirmed
         if (mode === 'customer') {
@@ -114,23 +273,85 @@ export const BookingsPage: React.FC<{
     return unsub;
   }, [userProfile.uid, mode, showToast]);
 
+  useEffect(() => {
+    const field = mode === 'partner' ? 'partnerId' : 'customerId';
+    const q = query(
+      collection(db, 'payments'),
+      where(field, '==', userProfile.uid),
+      limit(30)
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        const map: Record<string, PaymentRecord> = {};
+        snap.docs.forEach((d) => {
+          map[d.id] = { ...(d.data() as PaymentRecord), bookingId: d.id };
+        });
+        setPaymentsByBooking(map);
+      },
+      () => {
+        // Non-fatal: fallback to booking status fields
+      }
+    );
+  }, [userProfile.uid, mode]);
+
+  useEffect(() => {
+    const q = query(collection(db, 'reviews'), where('fromUid', '==', userProfile.uid), limit(50));
+    return onSnapshot(
+      q,
+      (snap) => {
+        const map: Record<string, Review> = {};
+        snap.docs.forEach((d) => {
+          const data = { id: d.id, ...(d.data() as Omit<Review, 'id'>) };
+          if (data.bookingId) map[data.bookingId] = data;
+        });
+        setMyReviewsByBooking(map);
+      },
+      () => setMyReviewsByBooking({})
+    );
+  }, [userProfile.uid]);
+
   const handlePartnerDecision = async (booking: Booking, decision: 'accepted' | 'declined') => {
     if (busyBookingId) return;
     setBusyBookingId(booking.id);
     try {
       await updateDoc(doc(db, 'bookings', booking.id), {
         partnerDecision: decision,
+        trackerStage: decision === 'accepted' ? 'partner_accepted' : booking.trackerStage || 'requested',
         status: decision === 'declined' ? 'partner_declined' : booking.status,
         updatedAt: serverTimestamp(),
       });
+      if (decision === 'declined') {
+        await releaseBookingSlots(db, {
+          bookingId: booking.id,
+          partnerId: booking.partnerId,
+          date: booking.date,
+          startTime: booking.startTime,
+          durationHours: booking.durationHours,
+        });
+      }
       await addDoc(collection(db, 'notifications'), {
         userId: booking.customerId,
         title: decision === 'accepted' ? 'Partner accepted your outing' : 'Partner declined request',
         body: `${booking.partnerName} ${decision} your booking for ${booking.date}.`,
         type: 'booking',
         targetScreen: 'bookings',
+        targetId: booking.id,
         read: false,
         createdAt: serverTimestamp(),
+      });
+      void emitAdminEvent({
+        userId: userProfile.uid,
+        displayName: userProfile.displayName,
+        photoURL: userProfile.photoURL,
+        photoThumb: userProfile.photoThumb,
+        eventType: 'booking_status',
+        title: 'Booking status updated.',
+        summary: `${booking.partnerName} ${decision} outing with ${booking.customerName} (${booking.date}).`,
+        changedFields: [booking.id, decision],
+        district: booking.district,
+        city: booking.city,
+        dedupRef: `${booking.id}_${decision}`,
       });
       showToast(decision === 'accepted' ? 'Request accepted!' : 'Request declined.', 'success');
     } catch (err) {
@@ -140,31 +361,62 @@ export const BookingsPage: React.FC<{
     }
   };
 
-  const handleRequestCancel = async (booking: Booking) => {
+  const handlePartnerTrackerAdvance = async (
+    booking: Booking,
+    nextStage: 'on_the_way' | 'completed'
+  ) => {
     if (busyBookingId) return;
     setBusyBookingId(booking.id);
-    const startMs = new Date(`${booking.date}T${booking.startTime}:00`).getTime();
-    const calc = calculateRefundTier(
-      booking.amount,
-      Number.isFinite(startMs) ? startMs : Date.now() + 86400000,
-      Date.now(),
-      mode === 'partner' ? 'partner' : 'customer'
-    );
+    const nowMs = Date.now();
     try {
-      await addDoc(collection(db, 'refunds'), {
-        bookingId: booking.id,
-        customerId: booking.customerId,
-        customerName: booking.customerName,
-        partnerId: booking.partnerId,
-        amountPaid: booking.amount,
-        refundAmount: calc.refundAmount,
-        refundPercent: calc.refundPercent,
-        reason: calc.reason,
-        status: 'requested',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      showToast(`Cancel & refund requested (${calc.refundPercent}% eligible).`, 'info');
+      if (nextStage === 'on_the_way') {
+        await updateDoc(doc(db, 'bookings', booking.id), {
+          trackerStage: 'on_the_way',
+          onTheWayAt: nowMs,
+          updatedAt: serverTimestamp(),
+        });
+        await addDoc(collection(db, 'notifications'), {
+          userId: booking.customerId,
+          title: 'Partner is on the way',
+          body: `${booking.partnerName} is heading to ${booking.meetingPlace}.`,
+          type: 'booking',
+          targetScreen: 'bookings',
+          targetId: booking.id,
+          read: false,
+          createdAt: serverTimestamp(),
+        }).catch(() => undefined);
+        showToast('Updated status: On the way!', 'success');
+      } else {
+        await updateDoc(doc(db, 'bookings', booking.id), {
+          status: 'completed',
+          trackerStage: 'completed',
+          completedAt: nowMs,
+          updatedAt: serverTimestamp(),
+        });
+        await releaseBookingSlots(db, {
+          bookingId: booking.id,
+          partnerId: booking.partnerId,
+          date: booking.date,
+          startTime: booking.startTime,
+          durationHours: booking.durationHours,
+        });
+        await addDoc(collection(db, 'notifications'), {
+          userId: booking.customerId,
+          title: 'Outing Completed! Leave a rating',
+          body: `Your outing with ${booking.partnerName} is complete. Rate your experience in Bookings.`,
+          type: 'booking',
+          targetScreen: 'bookings',
+          targetId: booking.id,
+          read: false,
+          createdAt: serverTimestamp(),
+        }).catch(() => undefined);
+        void emitBookingSystemMessage({
+          bookingId: booking.id,
+          senderId: userProfile.uid,
+          systemKey: 'booking_completed',
+        });
+        showToast('Outing marked completed!', 'success');
+      }
     } catch (err) {
       showToast(sanitizeErrorMessage(err), 'error');
     } finally {
@@ -172,18 +424,110 @@ export const BookingsPage: React.FC<{
     }
   };
 
+  const handleConfirmCancelAndRefund = async () => {
+    if (!cancelBooking || modalBusy) return;
+    setModalBusy(true);
+    const startMs = new Date(`${cancelBooking.date}T${cancelBooking.startTime}:00`).getTime();
+    const calc = calculateRefundTier(
+      cancelBooking.amount,
+      Number.isFinite(startMs) ? startMs : Date.now() + 86400000,
+      Date.now(),
+      mode === 'partner' ? 'partner' : 'customer'
+    );
+    const userNote = cancelReason.trim() || cancelPreset;
+    const finalReason = `${userNote} (${calc.reason})`.slice(0, 300);
+
+    try {
+      const refundRef = doc(db, 'refunds', cancelBooking.id);
+      const existing = await getDoc(refundRef).catch(() => null);
+      if (existing && existing.exists()) {
+        showToast('A refund request already exists for this booking.', 'info');
+        setCancelBooking(null);
+        setCancelReason('');
+        return;
+      }
+
+      await setDoc(refundRef, {
+        id: cancelBooking.id,
+        bookingId: cancelBooking.id,
+        customerId: cancelBooking.customerId,
+        customerName: cancelBooking.customerName,
+        partnerId: cancelBooking.partnerId,
+        amountPaid: cancelBooking.amount,
+        refundAmount: calc.refundAmount,
+        refundPercent: calc.refundPercent,
+        reason: finalReason,
+        status: 'requested',
+        refundSource: 'customer_cancel',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'bookings', cancelBooking.id), {
+        cancellationReason: finalReason,
+        cancelledBy: mode === 'partner' ? 'partner' : 'customer',
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined);
+
+      const otherUid = mode === 'partner' ? cancelBooking.customerId : cancelBooking.partnerId;
+      await addDoc(collection(db, 'notifications'), {
+        userId: otherUid,
+        title: 'Cancellation requested',
+        body: `${userProfile.displayName} requested cancellation for ${cancelBooking.date} (${calc.refundPercent}% refund tier).`,
+        type: 'refund',
+        targetScreen: 'bookings',
+        targetId: cancelBooking.id,
+        read: false,
+        createdAt: serverTimestamp(),
+      });
+      void emitBookingSystemMessage({
+        bookingId: cancelBooking.id,
+        senderId: userProfile.uid,
+        systemKey: 'booking_cancelled',
+        customText: `Cancellation requested: ${userNote} (${calc.refundPercent}% refund tier eligible).`,
+      });
+      void emitAdminEvent({
+        userId: userProfile.uid,
+        displayName: userProfile.displayName,
+        photoURL: userProfile.photoURL,
+        photoThumb: userProfile.photoThumb,
+        eventType: calc.refundAmount > 0 ? 'refund_requested' : 'booking_cancelled',
+        title: calc.refundAmount > 0 ? 'Customer requested booking refund.' : 'Booking cancelled by member.',
+        summary: `${userProfile.displayName} cancelled ${cancelBooking.date} (${calc.refundPercent}% refund tier · ${formatINR(calc.refundAmount)}).`,
+        changedFields: [cancelBooking.id, 'cancel_requested'],
+        district: cancelBooking.district,
+        city: cancelBooking.city,
+        dedupRef: `${cancelBooking.id}_cancel`,
+      });
+      showToast(`Cancel & refund requested (${calc.refundPercent}% eligible).`, 'info');
+      setCancelBooking(null);
+      setCancelReason('');
+    } catch (err) {
+      showToast(sanitizeErrorMessage(err), 'error');
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
   const handleSubmitReview = async () => {
     if (!reviewBooking || modalBusy) return;
+    const guard = canLeaveBookingReview(reviewBooking, userProfile.uid, mode);
+    if (!guard.ok) {
+      showToast(guard.reason || 'This booking cannot be reviewed right now.', 'error');
+      return;
+    }
     setModalBusy(true);
     try {
       const toUid = mode === 'customer' ? reviewBooking.partnerId : reviewBooking.customerId;
-      await addDoc(collection(db, 'reviews'), {
+      const reviewId = buildReviewDocId(reviewBooking.id, userProfile.uid);
+      await setDoc(doc(db, 'reviews', reviewId), {
         bookingId: reviewBooking.id,
         fromUid: userProfile.uid,
-        fromName: userProfile.displayName,
+        fromName: (userProfile.displayName || 'VeloPal Member').trim().slice(0, 80),
         toUid,
+        partnerName: reviewBooking.partnerName,
         role: mode === 'customer' ? 'customer_to_partner' : 'partner_to_customer',
         rating,
+        tags: reviewTags.slice(0, 6),
         comment: comment.trim().slice(0, 500),
         createdAt: serverTimestamp(),
       });
@@ -191,9 +535,10 @@ export const BookingsPage: React.FC<{
         ...(mode === 'customer' ? { customerReviewed: true } : { partnerReviewed: true }),
         updatedAt: serverTimestamp(),
       });
-      showToast('Review posted! Thanks for keeping VeloPal safe.', 'success');
+      showToast('Review posted! Companion rating updated.', 'success');
       setReviewBooking(null);
       setComment('');
+      setReviewTags([]);
       setRating(5);
     } catch (err) {
       showToast(sanitizeErrorMessage(err), 'error');
@@ -226,6 +571,327 @@ export const BookingsPage: React.FC<{
       showToast(sanitizeErrorMessage(err), 'error');
     } finally {
       setModalBusy(false);
+    }
+  };
+
+  const handlePartnerCheckIn = async (booking: Booking) => {
+    if (busyBookingId) return;
+    setBusyBookingId(booking.id);
+    try {
+      let coords: { lat: number; lng: number } | null = null;
+      let gpsDenied = false;
+
+      if (typeof navigator !== 'undefined' && navigator.geolocation) {
+        await new Promise<void>((resolve) => {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => {
+              coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+              resolve();
+            },
+            (err) => {
+              if (err.code === err.PERMISSION_DENIED) gpsDenied = true;
+              resolve();
+            },
+            { enableHighAccuracy: true, timeout: 7000, maximumAge: 15000 }
+          );
+        });
+      }
+
+      const evalRes = evaluatePartnerCheckIn({
+        scheduledDate: booking.date,
+        scheduledTime: booking.startTime,
+        durationHours: booking.durationHours,
+        nowMs: Date.now(),
+        partnerLat: coords ? (coords as { lat: number }).lat : null,
+        partnerLng: coords ? (coords as { lng: number }).lng : null,
+        meetingLat: booking.meetingLat ?? null,
+        meetingLng: booking.meetingLng ?? null,
+        gpsDenied,
+        graceMinutes: settings.noShowGraceMinutes ?? 15,
+      });
+
+      if (!evalRes.ok) {
+        showToast(evalRes.reason || 'Check-in is unavailable right now.', 'info');
+        return;
+      }
+
+      await updateDoc(doc(db, 'bookings', booking.id), {
+        arrivedPartner: true,
+        partnerCheckedInAt: Date.now(),
+        partnerCheckInLat: coords ? (coords as { lat: number }).lat : null,
+        partnerCheckInLng: coords ? (coords as { lng: number }).lng : null,
+        partnerCheckInVerified: evalRes.locationVerified,
+        partnerCheckInDistanceMeters: evalRes.distanceMeters,
+        partnerCheckInLocationDenied: evalRes.locationStatus === 'location_denied',
+        updatedAt: serverTimestamp(),
+      });
+
+      await addDoc(collection(db, 'notifications'), {
+        userId: booking.customerId,
+        title: 'Partner Checked In',
+        body: evalRes.locationVerified
+          ? `${booking.partnerName} checked in at ${booking.meetingPlace}.`
+          : `${booking.partnerName} checked in for your outing.`,
+        type: 'booking',
+        targetScreen: 'bookings',
+        targetId: booking.id,
+        read: false,
+        createdAt: serverTimestamp(),
+      }).catch(() => undefined);
+
+      showToast(
+        evalRes.locationVerified
+          ? 'Checked in! Location verified near meeting spot.'
+          : gpsDenied
+            ? 'Checked in! Note: GPS permission denied (recorded cleanly without penalty).'
+            : 'Checked in for your scheduled outing!',
+        'success'
+      );
+    } catch (err) {
+      showToast(sanitizeErrorMessage(err), 'error');
+    } finally {
+      setBusyBookingId(null);
+    }
+  };
+
+  const handleSubmitNoShowExplanation = async () => {
+    if (!explainBooking || modalBusy) return;
+    if (explainText.trim().length < 5) {
+      showToast('Enter a brief explanation for Admin review.', 'error');
+      return;
+    }
+    setModalBusy(true);
+    try {
+      await updateDoc(doc(db, 'bookings', explainBooking.id), {
+        partnerExplanation: explainText.trim().slice(0, 600),
+        updatedAt: serverTimestamp(),
+      });
+      void emitAdminEvent({
+        userId: userProfile.uid,
+        displayName: userProfile.displayName,
+        photoURL: userProfile.photoURL,
+        photoThumb: userProfile.photoThumb,
+        eventType: 'booking_status',
+        title: 'Partner submitted no-show explanation.',
+        summary: `${userProfile.displayName} submitted explanation for booking ${explainBooking.id}.`,
+        changedFields: [explainBooking.id, 'partnerExplanation'],
+        district: explainBooking.district,
+        city: explainBooking.city,
+        dedupRef: `${explainBooking.id}_explain`,
+      });
+      showToast('Explanation submitted for Admin review.', 'success');
+      setExplainBooking(null);
+      setExplainText('');
+    } catch (err) {
+      showToast(sanitizeErrorMessage(err), 'error');
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleOpenPayUpi = () => {
+    if (!payBooking) return;
+    const built = buildValidatedUpiLink({
+      upiId: settings.upiId,
+      payeeName: settings.payeeName || 'VeloPal',
+      amount: payBooking.amount,
+      note: `VeloPal ${payBooking.id}`,
+      reference: payBooking.id,
+      merchantCode: settings.merchantCode,
+      receiverVpaStatus: settings.receiverVpaStatus,
+      vpaLastError: settings.vpaLastError,
+    });
+    if (!built.ok || !built.link) {
+      setPayUpiError(built.error || 'Receiver UPI VPA is not configured or unsupported.');
+      showToast(built.error || 'Receiver UPI VPA is not configured or unsupported.', 'error');
+      return;
+    }
+    const env = detectUpiEnvironment();
+    payCleanupRef.current?.();
+    payCleanupRef.current = null;
+
+    if (!env.supportsAppLaunch) {
+      setPayOutcome('unsupported_device');
+      setPayAppLabel('UPI app');
+      showToast('Scan the QR code with Google Pay, PhonePe, or Paytm on your phone.', 'info');
+      return;
+    }
+
+    setPayAppLabel('UPI app chooser');
+    setPayOutcome(env.inIframe ? 'iframe_hint' : 'launching');
+    const launched = openUpiDeepLink(built.link, 'chooser', env);
+    if (!launched) {
+      setPayOutcome('not_installed');
+      showToast('Could not open a UPI app here. Scan the QR or copy the UPI ID to pay, then submit proof.', 'info');
+      return;
+    }
+    payCleanupRef.current = observeUpiAppLaunch({
+      bookingId: payBooking.id,
+      amount: payBooking.amount,
+      appId: 'chooser',
+      onOutcome: (next) => {
+        setPayOutcome(next);
+        if (next === 'returned') {
+          showToast('Welcome back! Submit your 12-digit UTR or screenshot so Admin can verify.', 'info');
+        } else if (next === 'not_installed') {
+          showToast('No UPI app opened. Pick an app below, scan the QR code, or copy the UPI ID.', 'info');
+        }
+      },
+    });
+  };
+
+  const handleSubmitBookingProof = async () => {
+    if (!payBooking) return;
+    const activeUser = auth.currentUser;
+    if (!activeUser || activeUser.uid !== userProfile.uid) {
+      showToast('Please sign in again before submitting payment proof.', 'error');
+      return;
+    }
+    const cleanUtr = payUtr.trim();
+    if (!isValidUtr(cleanUtr)) {
+      showToast('Enter a valid 12-digit UTR / transaction reference number.', 'error');
+      return;
+    }
+    if ((payBooking.paymentAttempts || 0) >= PAYMENT_SUBMISSIONS_LIMIT) {
+      showToast('Max 5 payment submissions per booking reached.', 'error');
+      return;
+    }
+    setPayState('loading');
+    try {
+      const token = await activeUser.getIdToken();
+      if (!token) throw new Error('Your session expired. Please sign in again.');
+
+      if (cleanUtr) {
+        const utrSnap = await getDoc(doc(db, 'utr_index', cleanUtr));
+        if (utrSnap.exists() && utrSnap.data()?.bookingId !== payBooking.id) {
+          showToast('This UTR has already been used for another booking.', 'error');
+          setPayState('idle');
+          return;
+        }
+      }
+
+      let screenshotStorageType: 'storage' | 'firestore_inline' | 'none' = 'none';
+      let screenshotUrl = '';
+      let screenshotMimeType = '';
+      if (payFile) {
+        try {
+          const uploaded = await uploadProofFileWithFallback({
+            storagePathBase: `payments/${payBooking.id}/${activeUser.uid}/proof`,
+            file: payFile,
+            maxDim: 1000,
+            maxImageBytes: 200_000,
+          });
+          screenshotStorageType = uploaded.storageType === 'storage' ? 'storage' : 'firestore_inline';
+          screenshotUrl = uploaded.url || '';
+          screenshotMimeType = uploaded.mimeType || payFile.type || 'image/jpeg';
+        } catch (uploadErr) {
+          if (!cleanUtr) {
+            throw new Error(
+              uploadErr instanceof Error
+                ? uploadErr.message
+                : 'Proof upload failed. Enter your 12-digit UTR or upload a smaller JPG/PNG/PDF.'
+            );
+          }
+          showToast('File upload failed, submitting UTR only.', 'info');
+        }
+      }
+
+      const upiCheck = validateMerchantUpiId(settings.upiId || '');
+      const validMerchantUpi = upiCheck.ok ? upiCheck.normalized.slice(0, 100) : '';
+
+      await setDoc(
+        doc(db, 'payments', payBooking.id),
+        {
+          bookingId: payBooking.id,
+          customerId: activeUser.uid,
+          customerName: (userProfile.displayName || 'VeloPal Member').trim().slice(0, 80),
+          partnerId: payBooking.partnerId,
+          partnerName: payBooking.partnerName,
+          amount: payBooking.amount,
+          platformFee: payBooking.platformFee,
+          partnerEarning: payBooking.partnerEarning,
+          upiIdUsed: validMerchantUpi,
+          utrNumber: cleanUtr,
+          screenshotStorageType,
+          screenshotUrl,
+          screenshotMimeType,
+          status: 'pending_verification',
+          rejectionReason: '',
+          submittedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      await updateDoc(doc(db, 'bookings', payBooking.id), {
+        status: 'payment_pending_verification',
+        paymentStatus: 'pending_verification',
+        paymentAttempts: (payBooking.paymentAttempts || 0) + 1,
+        updatedAt: serverTimestamp(),
+      });
+
+      void emitBookingSystemMessage({
+        bookingId: payBooking.id,
+        senderId: activeUser.uid,
+        systemKey: 'payment_pending',
+      });
+
+      if (cleanUtr) {
+        try {
+          await setDoc(doc(db, 'utr_index', cleanUtr), {
+            uid: activeUser.uid,
+            bookingId: payBooking.id,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      void emitAdminEvent({
+        userId: activeUser.uid,
+        displayName: userProfile.displayName,
+        photoURL: userProfile.photoURL,
+        photoThumb: userProfile.photoThumb,
+        eventType: 'payment_submitted',
+        title: 'New payment proof submitted.',
+        summary: `${userProfile.displayName} submitted ₹${payBooking.amount} proof for ${payBooking.partnerName}${cleanUtr ? ` (UTR ${cleanUtr})` : ''}.`,
+        changedFields: [payBooking.id, 'paymentProof'],
+        district: payBooking.district,
+        city: payBooking.city,
+        dedupRef: `${payBooking.id}_pay_${(payBooking.paymentAttempts || 0) + 1}`,
+      });
+
+      clearPendingUpiSession();
+      setPayState('success');
+      showToast('Payment proof submitted — awaiting verification.', 'success');
+      setTimeout(() => {
+        setPayBooking(null);
+        setPayUtr('');
+        setPayFile(null);
+        setPayState('idle');
+        setPayOutcome('idle');
+      }, 900);
+    } catch (err) {
+      setPayState('error');
+      showToast(sanitizeErrorMessage(err), 'error');
+      setTimeout(() => setPayState('idle'), 1500);
+    }
+  };
+
+  const handleDownloadReceipt = async (booking: Booking) => {
+    try {
+      let payData: Partial<PaymentRecord> | null = null;
+      try {
+        const snap = await getDoc(doc(db, 'payments', booking.id));
+        if (snap.exists()) payData = snap.data() as PaymentRecord;
+      } catch {
+        // Proceed cleanly with booking fields
+      }
+      const receipt = buildReceiptFromBooking(booking, payData);
+      downloadReceiptPdf(receipt);
+      showToast(`Receipt ${receipt.receiptId} downloaded.`, 'success');
+    } catch (err) {
+      showToast(sanitizeErrorMessage(err), 'error');
     }
   };
 
@@ -278,7 +944,7 @@ export const BookingsPage: React.FC<{
                     {b.meetingPlace}
                   </p>
                 </div>
-                <div className="text-right shrink-0">
+                <div className="text-right shrink-0 flex flex-col items-end gap-0.5">
                   <p className="font-extrabold tabular-nums text-slate-900 dark:text-white">
                     {formatINR(mode === 'partner' ? b.partnerEarning : b.amount)}
                   </p>
@@ -286,10 +952,68 @@ export const BookingsPage: React.FC<{
                     status={b.status === 'confirmed' ? 'Booking confirmed' : b.status.replace(/_/g, ' ')}
                     tone={toneForStatus(b.status)}
                   />
+                  {(() => {
+                    const payDoc = paymentsByBooking[b.id];
+                    const pDisp = getPaymentStatusDisplay(payDoc?.status || b.paymentStatus, b.status, b.refunded || payDoc?.refunded);
+                    return (
+                      <span className="text-[10px] font-bold text-slate-600 dark:text-white/70">
+                        {pDisp.shortBadge} · {pDisp.label}
+                      </span>
+                    );
+                  })()}
+                  {b.partnerCheckedInAt && (
+                    <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-300">
+                      {b.partnerCheckInVerified ? 'Partner checked in (GPS verified)' : 'Partner checked in'}
+                    </span>
+                  )}
+                  {b.noShowStatus && b.noShowStatus !== 'none' && (
+                    <span className="text-[10px] font-bold text-rose-600 dark:text-rose-300">
+                      {b.noShowStatus === 'confirmed_no_show'
+                        ? 'Confirmed No-Show'
+                        : b.noShowStatus === 'exception_approved'
+                          ? 'No-Show Waived'
+                          : 'No-Show Review'}
+                    </span>
+                  )}
                 </div>
               </div>
 
+              <BookingTracker booking={b} />
+
+              {mode === 'customer' &&
+                (b.status === 'payment_failed' || paymentsByBooking[b.id]?.status === 'rejected') && (
+                  <div className="rounded-2xl bg-rose-500/12 border border-rose-400/40 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 flex flex-col gap-0.5">
+                    <span className="font-extrabold">Payment Rejected</span>
+                    <span>
+                      {paymentsByBooking[b.id]?.rejectionReason || 'UTR could not be verified. Please re-submit your 12-digit UTR and screenshot.'}
+                    </span>
+                  </div>
+                )}
+
               <div className="flex flex-wrap gap-2">
+                {mode === 'customer' &&
+                  (b.status === 'requested' ||
+                    b.status === 'payment_failed' ||
+                    paymentsByBooking[b.id]?.status === 'rejected') && (
+                    <GlassButton
+                      size="sm"
+                      onClick={() => {
+                        setPayUtr('');
+                        setPayFile(null);
+                        setPayState('idle');
+                        setPayOutcome('idle');
+                        setPayAppLabel('UPI app');
+                        setPayUpiError('');
+                        setPayBooking(b);
+                      }}
+                    >
+                      <CurrencyInr size={15} weight="duotone" />{' '}
+                      {b.status === 'payment_failed' || paymentsByBooking[b.id]?.status === 'rejected'
+                        ? 'Re-submit payment proof'
+                        : 'Pay via UPI'}
+                    </GlassButton>
+                  )}
+
                 {mode === 'partner' && b.status === 'requested' && b.partnerDecision === 'pending' && (
                   <>
                     <GlassButton size="sm" disabled={busyBookingId === b.id} onClick={() => handlePartnerDecision(b, 'accepted')}>
@@ -301,9 +1025,87 @@ export const BookingsPage: React.FC<{
                   </>
                 )}
 
+                {mode === 'partner' &&
+                  b.status === 'confirmed' &&
+                  getTrackerStageIndex(deriveBookingTrackerStage(b)) < 3 && (
+                    <GlassButton
+                      size="sm"
+                      variant="secondary"
+                      disabled={busyBookingId === b.id}
+                      onClick={() => handlePartnerTrackerAdvance(b, 'on_the_way')}
+                    >
+                      <NavigationArrow size={15} weight="duotone" /> On the Way
+                    </GlassButton>
+                  )}
+
+                {mode === 'partner' && b.status === 'confirmed' && !b.partnerCheckedInAt && (
+                  <GlassButton
+                    size="sm"
+                    disabled={busyBookingId === b.id}
+                    onClick={() => handlePartnerCheckIn(b)}
+                  >
+                    <CheckCircle size={15} weight="duotone" /> Check in at spot
+                  </GlassButton>
+                )}
+
+                {mode === 'partner' && b.status === 'confirmed' && !b.qrVerifiedAt && (
+                  <GlassButton
+                    size="sm"
+                    onClick={() => setQrPartnerBooking(b)}
+                  >
+                    <QrCode size={15} weight="duotone" /> Scan Check-In QR
+                  </GlassButton>
+                )}
+
+                {mode === 'partner' && b.status === 'confirmed' && (
+                  <GlassButton
+                    size="sm"
+                    variant="success"
+                    disabled={busyBookingId === b.id}
+                    onClick={() => handlePartnerTrackerAdvance(b, 'completed')}
+                  >
+                    <CheckCircle size={15} weight="bold" /> Complete Service
+                  </GlassButton>
+                )}
+
+                {mode === 'customer' && b.status === 'confirmed' && (
+                  <GlassButton
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setQrCustomerBooking(b)}
+                  >
+                    <QrCode size={15} weight="duotone" /> Check-In QR
+                  </GlassButton>
+                )}
+
+                {mode === 'partner' &&
+                  (b.noShowStatus === 'no_show_pending' || b.noShowStatus === 'confirmed_no_show') && (
+                    <GlassButton
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setExplainText(b.partnerExplanation || '');
+                        setExplainBooking(b);
+                      }}
+                    >
+                      {b.partnerExplanation ? 'Update explanation' : 'Submit explanation'}
+                    </GlassButton>
+                  )}
+
                 {(b.status === 'confirmed' || b.status === 'completed') && (
                   <GlassButton size="sm" variant="secondary" onClick={() => onOpenChat(b.id)}>
                     <ChatCircleDots size={15} weight="duotone" /> Chat
+                  </GlassButton>
+                )}
+
+                {(b.status === 'confirmed' ||
+                  b.status === 'completed' ||
+                  b.paymentStatus === 'approved' ||
+                  b.paymentStatus === 'refund_processing' ||
+                  b.paymentStatus === 'refunded' ||
+                  b.refunded) && (
+                  <GlassButton size="sm" variant="secondary" onClick={() => handleDownloadReceipt(b)}>
+                    <DownloadSimple size={15} weight="duotone" /> {b.refunded || b.paymentStatus === 'refunded' ? 'Refund Receipt' : 'Receipt'}
                   </GlassButton>
                 )}
 
@@ -314,15 +1116,43 @@ export const BookingsPage: React.FC<{
                 )}
 
                 {b.status === 'completed' &&
-                  ((mode === 'customer' && !b.customerReviewed) || (mode === 'partner' && !b.partnerReviewed)) && (
-                    <GlassButton size="sm" onClick={() => setReviewBooking(b)}>
-                      <Star size={15} weight="duotone" /> Rate meet
+                  ((mode === 'customer' && !b.customerReviewed && !myReviewsByBooking[b.id]) ||
+                    (mode === 'partner' && !b.partnerReviewed && !myReviewsByBooking[b.id])) && (
+                    <GlassButton
+                      size="sm"
+                      onClick={() => {
+                        setRating(5);
+                        setReviewTags([]);
+                        setComment('');
+                        setReviewBooking(b);
+                      }}
+                    >
+                      <Star size={15} weight="duotone" /> {mode === 'customer' ? 'Rate companion' : 'Rate meet'}
                     </GlassButton>
                   )}
 
                 {['requested', 'payment_pending_verification', 'confirmed'].includes(b.status) && (
-                  <GlassButton size="sm" variant="secondary" disabled={busyBookingId === b.id} onClick={() => handleRequestCancel(b)}>
-                    Nah, cancel
+                  <GlassButton
+                    size="sm"
+                    variant="secondary"
+                    disabled={busyBookingId === b.id}
+                    onClick={() => {
+                      setCancelPreset('Schedule changed');
+                      setCancelReason('');
+                      setCancelBooking(b);
+                    }}
+                  >
+                    Cancel booking
+                  </GlassButton>
+                )}
+
+                {['requested', 'payment_pending_verification', 'confirmed'].includes(b.status) && (
+                  <GlassButton
+                    size="sm"
+                    variant="danger"
+                    onClick={() => setEmergencyBooking(b)}
+                  >
+                    <Siren size={15} weight="duotone" /> Emergency Help
                   </GlassButton>
                 )}
 
@@ -330,36 +1160,136 @@ export const BookingsPage: React.FC<{
                   <Warning size={15} weight="duotone" /> Report
                 </GlassButton>
               </div>
+
+              {b.status === 'completed' && myReviewsByBooking[b.id] && (
+                <div className="rounded-2xl bg-amber-500/10 border border-amber-400/30 px-3.5 py-2.5 flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-extrabold text-amber-700 dark:text-amber-300">
+                      Your rating
+                    </span>
+                    <span className="inline-flex items-center gap-0.5 text-amber-400" aria-label={`Rated ${myReviewsByBooking[b.id].rating} out of 5 stars`}>
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <Star
+                          key={n}
+                          size={13}
+                          weight={n <= myReviewsByBooking[b.id].rating ? 'fill' : 'regular'}
+                        />
+                      ))}
+                    </span>
+                  </div>
+                  {myReviewsByBooking[b.id].tags && myReviewsByBooking[b.id].tags!.length > 0 && (
+                    <p className="text-[11px] font-semibold text-slate-700 dark:text-white/75">
+                      {myReviewsByBooking[b.id].tags!.join(' · ')}
+                    </p>
+                  )}
+                  {myReviewsByBooking[b.id].comment && (
+                    <p className="text-xs text-slate-700 dark:text-white/85">
+                      &ldquo;{myReviewsByBooking[b.id].comment}&rdquo;
+                    </p>
+                  )}
+                </div>
+              )}
             </GlassPanel>
           ))}
         </div>
       )}
 
-      <BottomSheet open={Boolean(reviewBooking)} onClose={() => setReviewBooking(null)} title="Rate this meet">
+      <BottomSheet
+        open={Boolean(reviewBooking)}
+        onClose={() => setReviewBooking(null)}
+        title={mode === 'customer' ? 'Rate your companion' : 'Rate this meet'}
+      >
         <div className="flex flex-col gap-4">
-          <div className="flex items-center justify-center gap-2">
-            {[1, 2, 3, 4, 5].map((n) => (
-              <button
-                key={n}
-                type="button"
-                onClick={() => setRating(n)}
-                className={`w-12 h-12 rounded-full flex items-center justify-center cursor-pointer ${
-                  n <= rating ? 'bg-amber-400 text-slate-950' : 'liquid-glass text-slate-500 dark:text-white/50'
-                }`}
-              >
-                <Star size={22} weight={n <= rating ? 'fill' : 'regular'} />
-              </button>
-            ))}
+          {reviewBooking && (
+            <div className="rounded-2xl liquid-glass px-4 py-3 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-sm font-extrabold text-slate-900 dark:text-white truncate">
+                  {mode === 'customer' ? reviewBooking.partnerName : reviewBooking.customerName}
+                </p>
+                <p className="text-[11px] text-slate-600 dark:text-white/70 capitalize truncate">
+                  {reviewBooking.activity} · {reviewBooking.date}
+                </p>
+              </div>
+              <span className="text-xs font-extrabold text-amber-500 tabular-nums shrink-0">
+                {rating}/5 ★
+              </span>
+            </div>
+          )}
+
+          <div className="flex flex-col items-center gap-2">
+            <div className="flex items-center justify-center gap-2">
+              {[1, 2, 3, 4, 5].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  aria-label={`Rate ${n} ${n === 1 ? 'star' : 'stars'}`}
+                  aria-pressed={rating === n}
+                  onClick={() => setRating(n)}
+                  className={`w-12 h-12 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center cursor-pointer transition-transform active:scale-95 ${
+                    n <= rating
+                      ? 'bg-amber-400 text-slate-950 shadow-md'
+                      : 'liquid-glass text-slate-500 dark:text-white/50'
+                  }`}
+                >
+                  <Star size={22} weight={n <= rating ? 'fill' : 'regular'} />
+                </button>
+              ))}
+            </div>
+            <p className="text-xs font-bold text-slate-700 dark:text-white/80">
+              {rating === 5
+                ? 'Amazing outing!'
+                : rating === 4
+                ? 'Great experience'
+                : rating === 3
+                ? 'Good overall'
+                : rating === 2
+                ? 'Could be better'
+                : 'Needs improvement'}
+            </p>
           </div>
-          <textarea
-            rows={3}
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            placeholder="Share how the outing went…"
-            className="rounded-2xl liquid-glass p-3 text-sm text-slate-900 dark:text-white outline-none"
-          />
+
+          <div>
+            <p className="text-xs font-bold text-slate-700 dark:text-white/80 mb-2">
+              Highlights (optional)
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {REVIEW_HIGHLIGHT_TAGS.map((tag) => {
+                const selected = reviewTags.includes(tag);
+                return (
+                  <GlassButton
+                    key={tag}
+                    size="sm"
+                    variant="chip"
+                    selected={selected}
+                    onClick={() =>
+                      setReviewTags((prev) =>
+                        prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
+                      )
+                    }
+                  >
+                    {tag}
+                  </GlassButton>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <textarea
+              rows={3}
+              maxLength={500}
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              placeholder="Write a review about punctuality, friendliness, and the outing…"
+              className="rounded-2xl liquid-glass p-3 text-sm text-slate-900 dark:text-white outline-none"
+            />
+            <span className="text-[11px] text-right text-slate-500 dark:text-white/55 tabular-nums">
+              {comment.trim().length}/500
+            </span>
+          </div>
+
           <GlassButton fullWidth asyncState={modalBusy ? 'loading' : 'idle'} onClick={handleSubmitReview}>
-            Save it
+            Submit rating &amp; review
           </GlassButton>
         </div>
       </BottomSheet>
@@ -381,6 +1311,252 @@ export const BookingsPage: React.FC<{
           </GlassButton>
         </div>
       </BottomSheet>
+
+      <BottomSheet
+        open={Boolean(explainBooking)}
+        onClose={() => setExplainBooking(null)}
+        title="No-Show Explanation"
+      >
+        <div className="flex flex-col gap-4">
+          <p className="text-xs text-slate-600 dark:text-white/75">
+            Share what happened (e.g. emergency, customer request, or technical check-in issue). Admin reviews all records before applying penalties.
+          </p>
+          <textarea
+            rows={4}
+            value={explainText}
+            onChange={(e) => setExplainText(e.target.value)}
+            placeholder="Explain your attendance record…"
+            className="rounded-2xl liquid-glass p-3 text-sm text-slate-900 dark:text-white outline-none"
+          />
+          <GlassButton fullWidth asyncState={modalBusy ? 'loading' : 'idle'} onClick={handleSubmitNoShowExplanation}>
+            Submit explanation
+          </GlassButton>
+        </div>
+      </BottomSheet>
+
+      <BottomSheet
+        open={Boolean(payBooking)}
+        onClose={() => {
+          setPayBooking(null);
+          setPayUtr('');
+          setPayFile(null);
+          setPayState('idle');
+          setPayOutcome('idle');
+        }}
+        title="UPI payment"
+      >
+        {payBooking && (
+          <div className="flex flex-col gap-4">
+            <GlassPanel className="p-4 text-center flex flex-col items-center gap-3">
+              <p className="text-xs font-bold text-amber-600 dark:text-amber-300">
+                {payBooking.status === 'payment_failed' || paymentsByBooking[payBooking.id]?.status === 'rejected'
+                  ? `Rejected: ${paymentsByBooking[payBooking.id]?.rejectionReason || 'Previous proof was rejected'} — pay or re-submit proof below`
+                  : 'Pay via UPI so Admin can verify and confirm your outing'}
+              </p>
+              <p className="text-3xl font-extrabold font-dot text-slate-900 dark:text-white tabular-nums">
+                {formatINR(payBooking.amount)}
+              </p>
+              <p className="text-[11px] font-semibold text-slate-600 dark:text-white/70 tabular-nums">
+                {formatINR(payBooking.hourlyRate)}/hr × {payBooking.durationHours} hr (Fee {formatINR(payBooking.platformFee)} · Partner {formatINR(payBooking.partnerEarning)})
+              </p>
+              {payUpiError ? (
+                <p className="text-xs font-bold text-rose-600 dark:text-rose-300 bg-rose-500/15 border border-rose-400/40 rounded-2xl p-3">
+                  {payUpiError}
+                </p>
+              ) : (
+                <>
+                  {payQrUrl && (
+                    <img src={payQrUrl} alt="UPI payment QR code" className="w-44 h-44 rounded-2xl bg-white p-2 shadow-lg" />
+                  )}
+                  <div className="flex items-center justify-center flex-wrap gap-2">
+                    <span className="text-xs font-bold text-slate-800 dark:text-white/90">{settings.upiId.trim()}</span>
+                    <LiquidCopy value={settings.upiId.trim()} label="Copy UPI ID" />
+                  </div>
+                  {payUpiAdvisory && (
+                    <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-500/12 border border-amber-400/35 rounded-2xl px-3 py-2">
+                      {payUpiAdvisory}
+                    </p>
+                  )}
+                </>
+              )}
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-600 dark:text-white/65">Ref: {payBooking.id}</span>
+                <LiquidCopy value={payBooking.id} label="Copy ID" />
+              </div>
+            </GlassPanel>
+
+            <GlassButton
+              fullWidth
+              disabled={!payUpiLink || Boolean(payUpiError)}
+              onClick={handleOpenPayUpi}
+            >
+              <ArrowSquareOut size={18} weight="duotone" />
+              Pay via UPI · {formatINR(payBooking.amount)}
+            </GlassButton>
+
+            <UpiAppPicker
+              upiLink={payUpiLink}
+              bookingId={payBooking.id}
+              amount={payBooking.amount}
+              disabled={!payUpiLink || Boolean(payUpiError)}
+              disabledReason={payUpiError}
+              outcome={payOutcome}
+              selectedAppLabel={payAppLabel}
+              onOutcomeChange={(next, label) => {
+                setPayOutcome(next);
+                if (label) setPayAppLabel(label);
+              }}
+              onFocusProof={() => {
+                payUtrInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                payUtrInputRef.current?.focus();
+              }}
+              showToast={showToast}
+            />
+
+            <div className="flex flex-col gap-2.5 pt-2 border-t border-white/15">
+              <p className="text-xs font-bold text-slate-700 dark:text-white/80">
+                After paying via GPay, PhonePe, Paytm or another UPI app, enter your 12-digit UTR and upload your payment screenshot:
+              </p>
+              <input
+                ref={payUtrInputRef}
+                type="text"
+                inputMode="numeric"
+                maxLength={12}
+                value={payUtr}
+                onChange={(e) => setPayUtr(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                placeholder="12-digit UTR / transaction reference (required)"
+                className="h-12 rounded-2xl liquid-glass px-4 text-sm tabular-nums text-slate-900 dark:text-white outline-none"
+              />
+              <label className="h-12 rounded-2xl liquid-glass px-4 flex items-center justify-between text-xs font-bold text-slate-800 dark:text-white cursor-pointer">
+                <span className="flex items-center gap-2 truncate">
+                  <UploadSimple size={18} weight="duotone" />
+                  {payFile
+                    ? `${payFile.name} (${Math.max(1, Math.round(payFile.size / 1024))} KB)`
+                    : 'Upload payment screenshot (JPG, PNG or PDF)'}
+                </span>
+                <input
+                  type="file"
+                  accept={PROOF_ACCEPT_ATTR}
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] || null;
+                    if (!f) { setPayFile(null); return; }
+                    const v = validateProofFile(f);
+                    if (!v.ok) {
+                      showToast(v.error || 'Only JPG, PNG, or PDF files are allowed.', 'error');
+                      e.target.value = '';
+                      return;
+                    }
+                    setPayFile(f);
+                    showToast('Payment screenshot attached.', 'info');
+                  }}
+                />
+              </label>
+              <GlassButton
+                fullWidth
+                asyncState={payState}
+                successLabel="Proof submitted!"
+                onClick={handleSubmitBookingProof}
+              >
+                Submit payment proof
+              </GlassButton>
+              <p className="text-[11px] text-center text-slate-600 dark:text-white/65">
+                Status stays Pending / Under Admin Review until Admin approves your payment.
+              </p>
+            </div>
+          </div>
+        )}
+      </BottomSheet>
+      <BottomSheet
+        open={Boolean(cancelBooking)}
+        onClose={() => setCancelBooking(null)}
+        title="Cancel Booking & Request Refund"
+      >
+        {cancelBooking && (
+          <div className="flex flex-col gap-4">
+            {(() => {
+              const startMs = new Date(`${cancelBooking.date}T${cancelBooking.startTime}:00`).getTime();
+              const calc = calculateRefundTier(
+                cancelBooking.amount,
+                Number.isFinite(startMs) ? startMs : Date.now() + 86400000,
+                Date.now(),
+                mode === 'partner' ? 'partner' : 'customer'
+              );
+              return (
+                <GlassPanel className="p-3.5 text-xs flex flex-col gap-1">
+                  <div className="flex items-center justify-between font-extrabold text-slate-900 dark:text-white">
+                    <span>Eligible refund ({calc.refundPercent}%)</span>
+                    <span className="tabular-nums">{formatINR(calc.refundAmount)}</span>
+                  </div>
+                  <p className="text-slate-600 dark:text-white/70">{calc.reason}</p>
+                </GlassPanel>
+              );
+            })()}
+            <div className="flex flex-wrap gap-2">
+              {['Schedule changed', 'Emergency / Unwell', 'Partner unavailable', 'Other reason'].map((preset) => (
+                <GlassButton
+                  key={preset}
+                  size="sm"
+                  variant="chip"
+                  selected={cancelPreset === preset}
+                  onClick={() => setCancelPreset(preset)}
+                >
+                  {preset}
+                </GlassButton>
+              ))}
+            </div>
+            <textarea
+              rows={3}
+              maxLength={250}
+              value={cancelReason}
+              onChange={(e) => setCancelReason(e.target.value)}
+              placeholder="Optional note for Admin refund review…"
+              className="rounded-2xl liquid-glass p-3 text-sm text-slate-900 dark:text-white outline-none"
+            />
+            <p className="text-[11px] text-slate-600 dark:text-white/70">
+              For manual UPI bookings, Admin verifies and transfers your refund manually before marking it refunded.
+            </p>
+            <div className="flex gap-2">
+              <GlassButton variant="secondary" disabled={modalBusy} onClick={() => setCancelBooking(null)}>
+                Keep booking
+              </GlassButton>
+              <div className="flex-1">
+                <GlassButton
+                  fullWidth
+                  variant="danger"
+                  asyncState={modalBusy ? 'loading' : 'idle'}
+                  onClick={handleConfirmCancelAndRefund}
+                >
+                  Confirm cancel &amp; request refund
+                </GlassButton>
+              </div>
+            </div>
+          </div>
+        )}
+      </BottomSheet>
+
+      <CustomerQrPassSheet
+        booking={qrCustomerBooking}
+        onClose={() => setQrCustomerBooking(null)}
+      />
+
+      <PartnerQrScannerSheet
+        booking={qrPartnerBooking}
+        partnerProfile={userProfile}
+        onClose={() => setQrPartnerBooking(null)}
+        showToast={showToast}
+      />
+
+      <EmergencyHelpSheet
+        open={Boolean(emergencyBooking)}
+        booking={emergencyBooking}
+        userProfile={userProfile}
+        mode={mode}
+        onClose={() => setEmergencyBooking(null)}
+        onConfigureEmergencyContact={onOpenEmergencyContact}
+        onAlertSubmitted={onSosCreated}
+        showToast={showToast}
+      />
     </div>
   );
 };
@@ -391,10 +1567,23 @@ export const ChatPage: React.FC<{
   activeBookingId: string | null;
   onSelectBooking: (id: string | null) => void;
   showToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
-}> = ({ userProfile, mode, activeBookingId, onSelectBooking, showToast }) => {
+  onStartCall?: (booking: Booking, callType: CallType) => void;
+  onOpenEmergencyContact?: () => void;
+  onSosCreated?: (alert: SosAlert) => void;
+}> = ({
+  userProfile,
+  mode,
+  activeBookingId,
+  onSelectBooking,
+  showToast,
+  onStartCall,
+  onOpenEmergencyContact,
+  onSosCreated,
+}) => {
   const [rooms, setRooms] = useState<Booking[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState('');
+  const [emergencyOpen, setEmergencyOpen] = useState(false);
 
   useEffect(() => {
     const field = mode === 'partner' ? 'partnerId' : 'customerId';
@@ -408,6 +1597,8 @@ export const ChatPage: React.FC<{
         .map((d) => ({ id: d.id, ...(d.data() as Omit<Booking, 'id'>) }))
         .filter((b) => b.status === 'confirmed' || b.status === 'completed');
       setRooms(list);
+    }, () => {
+      setRooms([]);
     });
     return unsub;
   }, [userProfile.uid, mode]);
@@ -424,6 +1615,8 @@ export const ChatPage: React.FC<{
     );
     const unsub = onSnapshot(q, (snap) => {
       setMessages(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ChatMessage, 'id'>) })));
+    }, () => {
+      setMessages([]);
     });
     return unsub;
   }, [activeBookingId]);
@@ -490,15 +1683,97 @@ export const ChatPage: React.FC<{
     );
   }
 
+  const activeRoom = rooms.find((r) => r.id === activeBookingId) || null;
+  const peerUid = activeRoom
+    ? mode === 'partner'
+      ? activeRoom.customerId
+      : activeRoom.partnerId
+    : '';
+  const peerBlocked = Boolean(peerUid && isCallerBlocked(userProfile, peerUid));
+  const canCall = Boolean(
+    activeRoom &&
+      !peerBlocked &&
+      canUsersInitiateCall(activeRoom, userProfile.uid, { callerBlocked: userProfile.blockedCallers })
+  );
+
+  const handleToggleBlockCaller = async () => {
+    if (!peerUid) return;
+    try {
+      await updateDoc(doc(db, 'users', userProfile.uid), {
+        blockedCallers: peerBlocked ? arrayRemove(peerUid) : arrayUnion(peerUid),
+        updatedAt: serverTimestamp(),
+      });
+      showToast(
+        peerBlocked ? 'Calls unblocked for this user.' : 'Caller blocked. They can no longer ring you.',
+        'info'
+      );
+    } catch (err) {
+      showToast(sanitizeErrorMessage(err), 'error');
+    }
+  };
+
   return (
     <div className="flex flex-col gap-3 h-[calc(100vh-200px)] min-h-[420px]">
-      <div className="flex items-center justify-between">
-        <GlassButton variant="secondary" size="sm" onClick={() => onSelectBooking(null)}>
-          All chats
-        </GlassButton>
-        <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-300">
-          Numbers masked · Platonic only
-        </span>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <GlassButton variant="secondary" size="sm" onClick={() => onSelectBooking(null)}>
+            All chats
+          </GlassButton>
+          {activeRoom && (
+            <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+              {mode === 'partner' ? activeRoom.customerName : activeRoom.partnerName}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {canCall && activeRoom && onStartCall && (
+            <>
+              <GlassButton
+                size="sm"
+                variant="secondary"
+                aria-label="Start voice call"
+                onClick={() => onStartCall(activeRoom, 'audio')}
+              >
+                <PhoneCall size={16} weight="duotone" />
+                <span className="hidden sm:inline">Voice</span>
+              </GlassButton>
+              <GlassButton
+                size="sm"
+                variant="secondary"
+                aria-label="Start video call"
+                onClick={() => onStartCall(activeRoom, 'video')}
+              >
+                <VideoCamera size={16} weight="duotone" />
+                <span className="hidden sm:inline">Video</span>
+              </GlassButton>
+            </>
+          )}
+          {activeRoom && peerUid && (
+            <GlassButton
+              size="sm"
+              variant={peerBlocked ? 'danger' : 'secondary'}
+              aria-label={peerBlocked ? 'Unblock caller' : 'Block caller'}
+              onClick={handleToggleBlockCaller}
+            >
+              <Prohibit size={15} weight="duotone" />
+              <span className="hidden sm:inline">{peerBlocked ? 'Unblock calls' : 'Block calls'}</span>
+            </GlassButton>
+          )}
+          {activeRoom && (
+            <GlassButton
+              size="sm"
+              variant="danger"
+              aria-label="Emergency Help"
+              onClick={() => setEmergencyOpen(true)}
+            >
+              <Siren size={15} weight="duotone" />
+              <span className="hidden sm:inline">SOS</span>
+            </GlassButton>
+          )}
+          <span className="hidden md:inline text-[11px] font-bold text-emerald-600 dark:text-emerald-300">
+            Numbers masked
+          </span>
+        </div>
       </div>
 
       <GlassPanel className="flex-1 p-4 overflow-y-auto flex flex-col gap-2.5">
@@ -508,6 +1783,15 @@ export const ChatPage: React.FC<{
           </p>
         ) : (
           messages.map((m) => {
+            if (m.isSystem) {
+              return (
+                <div key={m.id} className="flex justify-center my-1">
+                  <span className="px-3 py-1 rounded-full bg-slate-900/8 dark:bg-white/10 border border-white/25 text-[11px] font-semibold text-slate-700 dark:text-white/80 text-center">
+                    {m.text}
+                  </span>
+                </div>
+              );
+            }
             const mine = m.senderId === userProfile.uid;
             return (
               <div key={m.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
@@ -538,6 +1822,17 @@ export const ChatPage: React.FC<{
           <PaperPlaneTilt size={20} weight="duotone" />
         </GlassButton>
       </form>
+
+      <EmergencyHelpSheet
+        open={emergencyOpen}
+        booking={activeRoom}
+        userProfile={userProfile}
+        mode={mode}
+        onClose={() => setEmergencyOpen(false)}
+        onConfigureEmergencyContact={onOpenEmergencyContact}
+        onAlertSubmitted={onSosCreated}
+        showToast={showToast}
+      />
     </div>
   );
 };
@@ -676,11 +1971,15 @@ export const LiveTrackingPage: React.FC<{
               size="sm"
               variant="secondary"
               onClick={async () => {
-                await updateDoc(doc(db, 'bookings', booking.id), {
-                  ...(mode === 'partner' ? { arrivedPartner: true } : { arrivedCustomer: true }),
-                  updatedAt: serverTimestamp(),
-                });
-                showToast?.('Marked arrived!', 'success');
+                try {
+                  await updateDoc(doc(db, 'bookings', booking.id), {
+                    ...(mode === 'partner' ? { arrivedPartner: true } : { arrivedCustomer: true }),
+                    updatedAt: serverTimestamp(),
+                  });
+                  showToast?.('Marked arrived!', 'success');
+                } catch (err) {
+                  showToast?.(sanitizeErrorMessage(err), 'error');
+                }
               }}
             >
               I&apos;ve arrived
@@ -689,9 +1988,13 @@ export const LiveTrackingPage: React.FC<{
               size="sm"
               variant="secondary"
               onClick={async () => {
-                await setDoc(doc(db, 'live_trips', booking.id), { active: false }, { merge: true });
-                setConsented(false);
-                showToast?.('Meet tracking stopped.', 'info');
+                try {
+                  await setDoc(doc(db, 'live_trips', booking.id), { active: false }, { merge: true });
+                  setConsented(false);
+                  showToast?.('Meet tracking stopped.', 'info');
+                } catch (err) {
+                  showToast?.(sanitizeErrorMessage(err), 'error');
+                }
               }}
             >
               Meet finished

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Camera,
   Image as ImageIcon,
@@ -15,9 +15,8 @@ import {
   deleteDoc,
   updateDoc,
   serverTimestamp,
-  writeBatch,
 } from 'firebase/firestore';
-import { db } from '../../lib/firebase';
+import { auth, db } from '../../lib/firebase';
 import { uploadImageWithFallback } from '../../lib/storageFallback';
 import { buildProfileSnapshotFromUser, emitAdminProfileActivity } from '../../lib/profileActivity';
 import { compressImage, stopMediaStream } from '../../utils/media';
@@ -28,8 +27,9 @@ import {
   isValidIndianPhone,
   normalizePhoneNumber,
   sanitizeErrorMessage,
+  sanitizeProfileUpdatePayload,
 } from '../../utils/logic';
-import { LANGUAGES } from '../../constants/config';
+import { ACTIVITIES, LANGUAGES } from '../../constants/config';
 import { TAMIL_NADU_DISTRICTS } from '../../constants/tamilNadu';
 import type { PreferredLanguage, UserProfile } from '../../types';
 import { BottomSheet, GlassPanel } from '../glass/GlassUI';
@@ -53,6 +53,7 @@ export const EditProfilePage: React.FC<{
   const [city, setCity] = useState(userProfile.city || '');
   const [bio, setBio] = useState(userProfile.bio || '');
   const [languages, setLanguages] = useState<string[]>(userProfile.languages || ['Tamil', 'English']);
+  const [interests, setInterests] = useState<string[]>(userProfile.interests || []);
   const [preferredLanguage, setPreferredLanguage] = useState<PreferredLanguage>(
     userProfile.preferredLanguage || 'en'
   );
@@ -69,6 +70,7 @@ export const EditProfilePage: React.FC<{
   const fileRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const lastSyncedUidRef = useRef<string>(userProfile.uid);
 
   const cityList = useMemo(() => {
     const found = TAMIL_NADU_DISTRICTS.find((d) => d.district === district);
@@ -86,6 +88,7 @@ export const EditProfilePage: React.FC<{
         city: userProfile.city || '',
         bio: userProfile.bio || '',
         languages: userProfile.languages || ['Tamil', 'English'],
+        interests: userProfile.interests || [],
         preferredLanguage: userProfile.preferredLanguage || 'en',
         ecName: userProfile.emergencyContact?.name || '',
         ecPhone: userProfile.emergencyContact?.phone || '',
@@ -93,6 +96,31 @@ export const EditProfilePage: React.FC<{
       }),
     [userProfile]
   );
+
+  // Sync form state cleanly when switching accounts or reopening after save
+  useEffect(() => {
+    if (lastSyncedUidRef.current !== userProfile.uid) {
+      lastSyncedUidRef.current = userProfile.uid;
+      setDisplayName(userProfile.displayName || '');
+      setPhone(userProfile.phone || '');
+      setDob(userProfile.dob || '');
+      setGender(userProfile.gender || '');
+      setDistrict(userProfile.district || 'Chennai');
+      setCity(userProfile.city || '');
+      setBio(userProfile.bio || '');
+      setLanguages(userProfile.languages || ['Tamil', 'English']);
+      setInterests(userProfile.interests || []);
+      setPreferredLanguage(userProfile.preferredLanguage || 'en');
+      setEcName(userProfile.emergencyContact?.name || '');
+      setEcPhone(userProfile.emergencyContact?.phone || '');
+      setEcRelation(userProfile.emergencyContact?.relation || 'Family');
+      setPhotoPreview(userProfile.photoThumb || userProfile.photoURL || '');
+      setPendingPhotoBlob(null);
+    } else if (!pendingPhotoBlob) {
+      const nextImg = userProfile.photoThumb || userProfile.photoURL || '';
+      if (nextImg && !photoPreview) setPhotoPreview(nextImg);
+    }
+  }, [userProfile, pendingPhotoBlob, photoPreview]);
 
   const isDirty =
     Boolean(pendingPhotoBlob) ||
@@ -105,6 +133,7 @@ export const EditProfilePage: React.FC<{
       city,
       bio,
       languages,
+      interests,
       preferredLanguage,
       ecName,
       ecPhone,
@@ -121,12 +150,19 @@ export const EditProfilePage: React.FC<{
     city,
     bio,
     languages,
+    interests,
     emergencyContact: { name: ecName, phone: ecPhone },
   });
 
   const handleToggleLanguage = (lang: string) => {
     setLanguages((prev) =>
       prev.includes(lang) ? (prev.length > 1 ? prev.filter((l) => l !== lang) : prev) : [...prev, lang]
+    );
+  };
+
+  const handleToggleInterest = (interestId: string) => {
+    setInterests((prev) =>
+      prev.includes(interestId) ? prev.filter((i) => i !== interestId) : [...prev, interestId].slice(0, 20)
     );
   };
 
@@ -230,6 +266,12 @@ export const EditProfilePage: React.FC<{
       showToast('Please fix the highlighted fields.', 'error');
       return;
     }
+    const activeUser = auth.currentUser;
+    if (!activeUser || activeUser.uid !== userProfile.uid) {
+      showToast('Please sign in again to save your profile.', 'error');
+      return;
+    }
+
     setSaveState('loading');
     try {
       const cleanPhone = phone.trim() ? normalizePhoneNumber(phone) : '';
@@ -237,13 +279,19 @@ export const EditProfilePage: React.FC<{
       const oldPhoneHash = userProfile.phoneHash || '';
 
       // Enforce unique phone number across users using privacy-safe phone_index collection
+      let phoneIndexWritable = true;
       if (newPhoneHash && newPhoneHash !== oldPhoneHash) {
-        const idxSnap = await getDoc(doc(db, 'phone_index', newPhoneHash));
-        if (idxSnap.exists() && idxSnap.data()?.uid !== userProfile.uid) {
-          setErrors((prev) => ({ ...prev, phone: 'This phone number is already used by another account.' }));
-          setSaveState('idle');
-          showToast('Phone number already in use.', 'error');
-          return;
+        try {
+          const idxSnap = await getDoc(doc(db, 'phone_index', newPhoneHash));
+          if (idxSnap.exists() && idxSnap.data()?.uid !== userProfile.uid) {
+            setErrors((prev) => ({ ...prev, phone: 'This phone number is already used by another account.' }));
+            setSaveState('idle');
+            showToast('Phone number already in use.', 'error');
+            return;
+          }
+        } catch {
+          // Do not block profile save if phone_index lookup is transiently unavailable or restricted
+          phoneIndexWritable = false;
         }
       }
 
@@ -251,36 +299,41 @@ export const EditProfilePage: React.FC<{
       let nextPhotoUrl = userProfile.photoURL || '';
       let nextPhotoThumb = userProfile.photoThumb || '';
       if (pendingPhotoBlob) {
-        const uploaded = await uploadImageWithFallback({
-          storagePath: `users/${userProfile.uid}/avatar.jpg`,
-          file: pendingPhotoBlob,
-          maxDim: 360,
-          maxBytes: 90_000,
-          squareCrop: true,
-        });
-        const thumb = await compressImage(pendingPhotoBlob, {
+        try {
+          const uploaded = await uploadImageWithFallback({
+            storagePath: `users/${userProfile.uid}/avatar.jpg`,
+            file: pendingPhotoBlob,
+            maxDim: 360,
+            maxBytes: 90_000,
+            squareCrop: true,
+          });
+          if (uploaded.storageType === 'storage' && uploaded.url && uploaded.url.length <= 500) {
+            nextPhotoUrl = uploaded.url;
+          }
+        } catch {
+          // Ignore Storage upload failures; inline thumbnail fallback saves inside Firestore
+        }
+
+        let thumb = await compressImage(pendingPhotoBlob, {
           maxDim: 120,
           maxBytes: 12_000,
           squareCrop: true,
         });
-        nextPhotoThumb = thumb.dataUrl;
-        nextPhotoUrl = uploaded.storageType === 'storage' && uploaded.url ? uploaded.url : nextPhotoUrl;
+        if (thumb.dataUrl.length > 24_500) {
+          thumb = await compressImage(pendingPhotoBlob, {
+            maxDim: 96,
+            maxBytes: 8_000,
+            squareCrop: true,
+          });
+        }
+        nextPhotoThumb = thumb.dataUrl.length <= 25_000 ? thumb.dataUrl : '';
       }
 
-      const finalName = isApprovedPartner ? userProfile.verifiedName || userProfile.displayName : displayName.trim();
+      const finalName = isApprovedPartner
+        ? userProfile.verifiedName || userProfile.displayName
+        : displayName.trim();
 
-      const batch = writeBatch(db);
-      if (newPhoneHash && newPhoneHash !== oldPhoneHash) {
-        batch.set(doc(db, 'phone_index', newPhoneHash), {
-          uid: userProfile.uid,
-          updatedAt: serverTimestamp(),
-        });
-      }
-      if (oldPhoneHash && oldPhoneHash !== newPhoneHash) {
-        batch.delete(doc(db, 'phone_index', oldPhoneHash));
-      }
-
-      batch.update(doc(db, 'users', userProfile.uid), {
+      const sanitized = sanitizeProfileUpdatePayload({
         displayName: finalName,
         photoURL: nextPhotoUrl,
         photoThumb: nextPhotoThumb,
@@ -292,63 +345,102 @@ export const EditProfilePage: React.FC<{
         city,
         bio: bio.trim(),
         languages,
+        interests,
         preferredLanguage,
         emergencyContact:
           ecName.trim() || ecPhone.trim()
-            ? { name: ecName.trim(), phone: normalizePhoneNumber(ecPhone), relation: ecRelation.trim() || 'Family' }
+            ? { name: ecName.trim(), phone: ecPhone.trim(), relation: ecRelation.trim() || 'Family' }
             : null,
-        updatedAt: serverTimestamp(),
       });
 
-      await batch.commit();
+      const userRef = doc(db, 'users', userProfile.uid);
+      const userSnap = await getDoc(userRef);
+      if (userSnap.exists()) {
+        await updateDoc(userRef, {
+          ...sanitized,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(userRef, {
+          uid: userProfile.uid,
+          is18Confirmed: true,
+          partnerStatus: 'not_submitted',
+          verifiedName: '',
+          blocked: false,
+          ratingAvg: 0,
+          ratingCount: 0,
+          ...sanitized,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
 
-      const nextEmergencyContact =
-        ecName.trim() || ecPhone.trim()
-          ? { name: ecName.trim(), phone: normalizePhoneNumber(ecPhone), relation: ecRelation.trim() || 'Family' }
-          : null;
+      // Safely sync phone_index outside the profile write so a missing/stale index doc never blocks saving
+      if (phoneIndexWritable && newPhoneHash && newPhoneHash !== oldPhoneHash) {
+        await setDoc(doc(db, 'phone_index', newPhoneHash), {
+          uid: userProfile.uid,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+      if (oldPhoneHash && oldPhoneHash !== newPhoneHash) {
+        try {
+          const oldSnap = await getDoc(doc(db, 'phone_index', oldPhoneHash));
+          if (oldSnap.exists() && oldSnap.data()?.uid === userProfile.uid) {
+            await deleteDoc(doc(db, 'phone_index', oldPhoneHash));
+          }
+        } catch {
+          // Non-fatal cleanup
+        }
+      }
 
       // Emit real-time admin profile activity notification (deduplicated against backend trigger)
       void emitAdminProfileActivity(
         buildProfileSnapshotFromUser(userProfile),
         buildProfileSnapshotFromUser(userProfile, {
-          displayName: finalName,
-          photoURL: nextPhotoUrl,
-          photoThumb: nextPhotoThumb,
-          phone: cleanPhone,
-          dob: dob.trim(),
-          gender,
-          district,
-          city,
-          bio: bio.trim(),
-          languages,
-          preferredLanguage,
-          emergencyContact: nextEmergencyContact,
+          displayName: sanitized.displayName,
+          photoURL: sanitized.photoURL,
+          photoThumb: sanitized.photoThumb,
+          phone: sanitized.phone,
+          dob: sanitized.dob,
+          gender: sanitized.gender,
+          district: sanitized.district,
+          city: sanitized.city,
+          bio: sanitized.bio,
+          languages: sanitized.languages,
+          interests: sanitized.interests,
+          preferredLanguage: sanitized.preferredLanguage,
+          emergencyContact: sanitized.emergencyContact,
         })
       );
 
-      // Mirror private phone copy
-      await setDoc(
-        doc(db, 'users', userProfile.uid, 'private', 'info'),
-        { uid: userProfile.uid, phone: cleanPhone, updatedAt: serverTimestamp() },
-        { merge: true }
-      ).catch(() => {});
+      // Mirror private phone copy (include email required by private doc rules if creating fresh)
+      if (activeUser.email || userSnap.exists()) {
+        await setDoc(
+          doc(db, 'users', userProfile.uid, 'private', 'info'),
+          {
+            uid: userProfile.uid,
+            email: (activeUser.email || '').slice(0, 160),
+            phone: sanitized.phone,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
 
-      // Sync approved partner listing city/name/photo if applicable
+      // Sync approved partner listing city/photo/interests if applicable
       if (isApprovedPartner) {
         await updateDoc(doc(db, 'partners', userProfile.uid), {
-          district,
-          city,
-          ...(nextPhotoThumb ? { thumbDataUrl: nextPhotoThumb } : {}),
+          district: sanitized.district,
+          city: sanitized.city,
+          languages: sanitized.languages,
+          interests: sanitized.interests,
+          ...(sanitized.photoThumb ? { thumbDataUrl: sanitized.photoThumb } : {}),
           updatedAt: serverTimestamp(),
         }).catch(() => {});
       }
 
-      // Clean old unused phone_index fallback safety (already in batch)
-      if (!newPhoneHash && oldPhoneHash) {
-        await deleteDoc(doc(db, 'phone_index', oldPhoneHash)).catch(() => {});
-      }
-
       setPendingPhotoBlob(null);
+      setPhotoPreview(sanitized.photoThumb || sanitized.photoURL || '');
       setSaveState('success');
       showToast('Profile saved!', 'success');
       setTimeout(() => setSaveState('idle'), 1600);
@@ -566,6 +658,30 @@ export const EditProfilePage: React.FC<{
                 >
                   {active && <CheckCircle size={13} weight="fill" className="inline mr-1 text-emerald-500" />}
                   {lang}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div>
+          <label className="text-xs font-extrabold text-slate-800 dark:text-white mb-2 block">Interests</label>
+          <div className="flex flex-wrap gap-2">
+            {ACTIVITIES.map((act) => {
+              const active = interests.includes(act.label) || interests.includes(act.id);
+              return (
+                <button
+                  key={act.id}
+                  type="button"
+                  onClick={() => handleToggleInterest(act.label)}
+                  className={`h-10 px-4 rounded-full text-xs font-extrabold transition-all cursor-pointer border ${
+                    active
+                      ? 'bg-white text-slate-950 border-white shadow-sm'
+                      : 'liquid-glass text-slate-800 dark:text-white/80 border-white/20'
+                  }`}
+                >
+                  {active && <CheckCircle size={13} weight="fill" className="inline mr-1 text-emerald-500" />}
+                  {act.label}
                 </button>
               );
             })}

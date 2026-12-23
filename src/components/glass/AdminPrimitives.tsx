@@ -414,6 +414,7 @@ export const MediaZoomModal: React.FC<{
   onClose: () => void;
 }> = ({ src, alt, onClose }) => {
   const [zoom, setZoom] = useState(1);
+  const reduced = useReducedEffects();
 
   useEffect(() => {
     setZoom(1);
@@ -435,55 +436,63 @@ export const MediaZoomModal: React.FC<{
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.18 }}
+          transition={{ duration: reduced ? 0.12 : 0.2 }}
           className="fixed inset-0 z-[98] bg-slate-950/90 backdrop-blur-md flex flex-col p-4"
         >
-          <div className="flex items-center justify-between gap-2 pb-3 shrink-0">
-            <p className="text-sm font-bold text-white truncate">{alt}</p>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                aria-label="Zoom out"
-                onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(2))))}
-                className="w-11 h-11 rounded-full bg-white/15 border border-white/25 text-white flex items-center justify-center cursor-pointer glass-focus"
-              >
-                <MagnifyingGlassMinus size={18} weight="bold" />
-              </button>
-              <button
-                type="button"
-                aria-label="Zoom in"
-                onClick={() => setZoom((z) => Math.min(3, Number((z + 0.5).toFixed(2))))}
-                className="w-11 h-11 rounded-full bg-white/15 border border-white/25 text-white flex items-center justify-center cursor-pointer glass-focus"
-              >
-                <MagnifyingGlassPlus size={18} weight="bold" />
-              </button>
-              <button
-                type="button"
-                aria-label="Close zoom viewer"
-                onClick={onClose}
-                className="w-11 h-11 rounded-full bg-white text-slate-950 flex items-center justify-center cursor-pointer glass-focus"
-              >
-                <X size={18} weight="bold" />
-              </button>
-            </div>
-          </div>
-          <div
-            onClick={onClose}
-            className="flex-1 overflow-auto flex items-center justify-center rounded-[28px] bg-black/40 border border-white/15"
+          <motion.div
+            initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.92, y: 16 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.94, y: 12 }}
+            transition={reduced ? { duration: 0.12 } : { type: 'spring', stiffness: 380, damping: 32, mass: 0.85 }}
+            className="flex flex-col flex-1 min-h-0"
           >
-            <motion.img
-              src={src}
-              alt={alt}
-              referrerPolicy="no-referrer"
-              onClick={(e) => {
-                e.stopPropagation();
-                setZoom((z) => (z >= 2 ? 1 : 2));
-              }}
-              animate={{ scale: zoom }}
-              transition={{ type: 'spring', stiffness: 320, damping: 30 }}
-              className="max-w-full max-h-full object-contain rounded-2xl cursor-zoom-in select-none"
-            />
-          </div>
+            <div className="flex items-center justify-between gap-2 pb-3 shrink-0">
+              <p className="text-sm font-bold text-white truncate">{alt}</p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  aria-label="Zoom out"
+                  onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(2))))}
+                  className="w-11 h-11 rounded-full bg-white/15 border border-white/25 text-white flex items-center justify-center cursor-pointer glass-focus"
+                >
+                  <MagnifyingGlassMinus size={18} weight="bold" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Zoom in"
+                  onClick={() => setZoom((z) => Math.min(3, Number((z + 0.5).toFixed(2))))}
+                  className="w-11 h-11 rounded-full bg-white/15 border border-white/25 text-white flex items-center justify-center cursor-pointer glass-focus"
+                >
+                  <MagnifyingGlassPlus size={18} weight="bold" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Close zoom viewer"
+                  onClick={onClose}
+                  className="w-11 h-11 rounded-full bg-white text-slate-950 flex items-center justify-center cursor-pointer glass-focus"
+                >
+                  <X size={18} weight="bold" />
+                </button>
+              </div>
+            </div>
+            <div
+              onClick={onClose}
+              className="flex-1 overflow-auto flex items-center justify-center rounded-[28px] bg-black/40 border border-white/15"
+            >
+              <motion.img
+                src={src}
+                alt={alt}
+                referrerPolicy="no-referrer"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setZoom((z) => (z >= 2 ? 1 : 2));
+                }}
+                animate={{ scale: zoom }}
+                transition={{ type: 'spring', stiffness: 320, damping: 30 }}
+                className="max-w-full max-h-full object-contain rounded-2xl cursor-zoom-in select-none"
+              />
+            </div>
+          </motion.div>
         </motion.div>
       )}
     </AnimatePresence>
@@ -717,3 +726,67 @@ export const StickyActionBar: React.FC<{
     </div>
   </div>
 );
+
+/* 14. Responsive iOS 26 Liquid Glass Admin section header */
+export const AdminTitleBar: React.FC<{
+  title: string;
+  subtitle: string;
+  icon?: React.ReactNode;
+  badge?: number;
+  action?: React.ReactNode;
+}> = ({ title, subtitle, icon, badge, action }) => (
+  <div className="admin-glass-surface admin-rim rounded-[28px] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+    <div className="flex items-center gap-3 min-w-0">
+      <div className="w-11 h-11 rounded-[16px] bg-gradient-to-br from-indigo-500/30 to-cyan-400/25 border border-cyan-300/40 flex items-center justify-center text-indigo-800 dark:text-cyan-200 shrink-0 shadow-sm">
+        {icon || <Sparkle size={22} weight="duotone" />}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2 flex-wrap">
+          <h2 className="text-base font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
+            {title}
+          </h2>
+          {typeof badge === 'number' && badge > 0 && (
+            <span className="min-w-[24px] h-5 px-2 rounded-full bg-cyan-300 text-slate-950 text-[10px] font-extrabold inline-flex items-center justify-center tabular-nums shrink-0">
+              <RollingNumber value={badge} />
+            </span>
+          )}
+        </div>
+        <p className="text-xs text-slate-600 dark:text-white/70 line-clamp-2 sm:truncate">{subtitle}</p>
+      </div>
+    </div>
+    {action && <div className="flex flex-wrap items-center gap-2 shrink-0">{action}</div>}
+  </div>
+);
+
+
+/* 14. Responsive iOS 26 Liquid Glass Admin section header */
+export const AdminTitleBar: React.FC<{
+  title: string;
+  subtitle: string;
+  icon?: React.ReactNode;
+  badge?: number;
+  action?: React.ReactNode;
+}> = ({ title, subtitle, icon, badge, action }) => (
+  <div className="admin-glass-surface admin-rim rounded-[28px] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+    <div className="flex items-center gap-3 min-w-0">
+      <div className="w-11 h-11 rounded-[16px] bg-gradient-to-br from-indigo-500/30 to-cyan-400/25 border border-cyan-300/40 flex items-center justify-center text-indigo-800 dark:text-cyan-200 shrink-0 shadow-sm">
+        {icon || <Sparkle size={22} weight="duotone" />}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2 flex-wrap">
+          <h2 className="text-base font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
+            {title}
+          </h2>
+          {typeof badge === 'number' && badge > 0 && (
+            <span className="min-w-[24px] h-5 px-2 rounded-full bg-cyan-300 text-slate-950 text-[10px] font-extrabold inline-flex items-center justify-center tabular-nums shrink-0">
+              <RollingNumber value={badge} />
+            </span>
+          )}
+        </div>
+        <p className="text-xs text-slate-600 dark:text-white/70 line-clamp-2 sm:truncate">{subtitle}</p>
+      </div>
+    </div>
+    {action && <div className="flex flex-wrap items-center gap-2 shrink-0">{action}</div>}
+  </div>
+);
+

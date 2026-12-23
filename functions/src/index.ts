@@ -54,19 +54,27 @@ const TN_DISTRICT_COORDS: Record<string, { lat: number; lng: number }> = {
 
 const FUN_MESSAGES = [
   {
-    title: 'Hey! A new partner just joined near you!',
-    body: 'Someone new is waiting to connect!',
-  },
-  {
-    title: 'Your next fun connection might be nearby!',
+    title: 'Yaaru unga inniki VeloPal? Come find out!',
     body: 'Open VeloPal for coffee, city walks & good vibes.',
   },
   {
-    title: 'Someone new is waiting to connect!',
-    body: 'Check out verified pals active around you.',
+    title: "Brooo! Who's your VeloPal today?",
+    body: 'New partners are waiting. Come check them out!',
   },
   {
-    title: 'New partners are joining around your location!',
+    title: 'Hey! New VeloPal partners just joined near you!',
+    body: 'Check out verified pals active around your area.',
+  },
+  {
+    title: 'Your next VeloPal partner might be nearby!',
+    body: 'Someone new is waiting to connect!',
+  },
+  {
+    title: "Come on! Let's make today more fun!",
+    body: 'New partners are joining around your location!',
+  },
+  {
+    title: 'VeloPal has something new for you!',
     body: 'Swing by VeloPal and say hello.',
   },
 ];
@@ -153,7 +161,7 @@ async function createSmartNotifWithCap(params: {
   notifId: string;
   title: string;
   body: string;
-  type: 'partner' | 'system';
+  type: 'partner' | 'fun' | 'system';
   prefs?: Prefs;
   dateKey: string;
 }): Promise<boolean> {
@@ -211,12 +219,19 @@ export const sendPushOnNotificationCreate = onDocumentCreated(
 
     const type = String(data.type || 'system');
     const isSos = type === 'sos';
-    const title = sanitizePushText(String(data.title || (isSos ? 'EMERGENCY SOS' : 'VeloPal')));
+    const isCall = type === 'call';
+    const isHigh = isSos || isCall;
+    const title = sanitizePushText(
+      String(data.title || (isSos ? 'EMERGENCY SOS' : isCall ? 'Incoming VeloPal Call' : 'VeloPal'))
+    );
     const body = sanitizePushText(String(data.body || 'Open VeloPal to check your update.'));
     const targetScreen = String(data.targetScreen || (isSos ? 'admin_sos_reports' : 'notifications'));
     const targetId = String(data.targetId || '');
+    const callType = String(data.callType || 'audio');
     const tag =
-      type === 'chat' && targetId
+      isCall && targetId
+        ? `vp-call-${targetId}`
+        : type === 'chat' && targetId
         ? `vp-chat-${targetId}`
         : isSos
         ? `vp-sos-${targetId || 'alert'}`
@@ -237,12 +252,33 @@ export const sendPushOnNotificationCreate = onDocumentCreated(
         type,
         targetScreen,
         targetId,
+        callId: isCall ? targetId : '',
+        callType: isCall ? callType : '',
         notifId: event.params.notifId,
       },
+      android: isHigh
+        ? {
+            priority: 'high',
+            ttl: isCall ? 45_000 : 300_000,
+          }
+        : undefined,
+      apns: isHigh
+        ? {
+            headers: {
+              'apns-priority': '10',
+            },
+            payload: {
+              aps: {
+                sound: 'default',
+                contentAvailable: true,
+              },
+            },
+          }
+        : undefined,
       webpush: {
         headers: {
-          Urgency: isSos ? 'high' : 'normal',
-          TTL: isSos ? '300' : '86400',
+          Urgency: isHigh ? 'high' : 'normal',
+          TTL: isCall ? '45' : isSos ? '300' : '86400',
         },
         notification: {
           title,
@@ -251,8 +287,12 @@ export const sendPushOnNotificationCreate = onDocumentCreated(
           badge: '/icons/badge-96.png',
           tag,
           renotify: true,
-          requireInteraction: isSos,
-          vibrate: isSos ? [300, 120, 300, 120, 400] : [60, 40, 60],
+          requireInteraction: isHigh,
+          vibrate: isSos
+            ? [300, 120, 300, 120, 400]
+            : isCall
+            ? [400, 200, 400, 200, 400]
+            : [60, 40, 60],
         },
       },
     });
@@ -338,12 +378,12 @@ export const onPartnerAvailableNotify = onDocumentWritten('partners/{partnerId}'
     const cityDisplay = String(after.city || after.district || 'your area');
     const title =
       matchedKind === 'location'
-        ? 'New partners are joining around your location!'
-        : 'Hey! A new partner just joined near you!';
+        ? 'Your next VeloPal partner might be nearby!'
+        : `${cityDisplay} users! Someone new is available on VeloPal!`;
     const body =
       matchedKind === 'location' && approxKm
-        ? `Your next fun connection might be nearby (~${approxKm} km away)!`
-        : `Someone new is waiting to connect in ${cityDisplay}!`;
+        ? `Hey! New VeloPal partners just joined ~${approxKm} km from you. Come check them out!`
+        : `New partners are waiting in ${cityDisplay}. Come check them out!`;
 
     tasks.push(
       createSmartNotifWithCap({
@@ -428,7 +468,7 @@ export const sendFunAndReminderNotifications = onSchedule(
             notifId,
             title: msg.title,
             body: msg.body,
-            type: 'system',
+            type: 'fun',
             prefs,
             dateKey,
           }).then((sent) => {
@@ -454,7 +494,11 @@ type ProfileActivityEventType =
   | 'photo_changed'
   | 'languages_updated'
   | 'interests_updated'
-  | 'emergency_updated';
+  | 'emergency_updated'
+  | 'partner_application'
+  | 'booking_created'
+  | 'booking_status'
+  | 'payment_submitted';
 
 function normalizeList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
@@ -483,19 +527,21 @@ function sameEc(a: Record<string, unknown> | null | undefined, b: Record<string,
 
 function computeCompletenessBackend(data: Record<string, unknown>): { percent: number; missing: string[] } {
   const ec = (data.emergencyContact || null) as Record<string, unknown> | null;
+  const ecDigits = ec ? String(ec.phone || '').replace(/\D/g, '') : '';
   const checks: Array<{ ok: boolean; label: string }> = [
     { ok: Boolean(String(data.displayName || '').trim().length >= 2), label: 'Full name' },
-    { ok: Boolean(String(data.photoThumb || data.photoURL || '').trim()), label: 'Profile photo' },
+    { ok: Boolean(String(data.photoThumb || data.photoURL || '').trim()), label: 'Photo' },
     { ok: Boolean(String(data.phone || '').replace(/\D/g, '').length >= 10), label: 'Phone number' },
     { ok: Boolean(String(data.dob || '').trim()), label: 'Date of birth' },
     { ok: Boolean(String(data.district || '').trim() && String(data.city || '').trim()), label: 'District & city' },
     { ok: Boolean(String(data.bio || '').trim().length >= 10), label: 'Short bio' },
     { ok: Array.isArray(data.languages) && data.languages.length > 0, label: 'Languages' },
-    { ok: Boolean(ec && String(ec.name || '').trim() && String(ec.phone || '').trim()), label: 'Emergency contact' },
+    { ok: Array.isArray(data.interests) && data.interests.length > 0, label: 'Interests' },
+    { ok: Boolean(ec && String(ec.name || '').trim() && ecDigits.length >= 10), label: 'Emergency contact' },
   ];
   const done = checks.filter((c) => c.ok).length;
   return {
-    percent: Math.round((done / checks.length) * 100),
+    percent: Math.min(100, Math.max(0, Math.round((done / checks.length) * 100))),
     missing: checks.filter((c) => !c.ok).map((c) => c.label),
   };
 }
@@ -533,6 +579,14 @@ function activityTitleFor(eventType: ProfileActivityEventType): string {
       return 'A user has updated their languages.';
     case 'emergency_updated':
       return 'Emergency contact details updated.';
+    case 'partner_application':
+      return 'New partner verification proof submitted.';
+    case 'booking_created':
+      return 'New booking request created.';
+    case 'booking_status':
+      return 'Booking status updated.';
+    case 'payment_submitted':
+      return 'New payment proof submitted.';
     default:
       return 'User profile information has been updated.';
   }
@@ -730,4 +784,795 @@ export const onPartnerInterestsActivity = onDocumentWritten('partners/{uid}', as
     createdAt: FieldValue.serverTimestamp(),
   });
 });
+
+// ---------- 5. Real-time Admin & User Event Triggers (Verifications, Bookings, Payments) ----------
+
+export const onPartnerVerificationNotify = onDocumentWritten(
+  'partner_verifications/{uid}',
+  async (event) => {
+    const before = event.data?.before?.data() as Record<string, unknown> | undefined;
+    const after = event.data?.after?.data() as Record<string, unknown> | undefined;
+    if (!after) return;
+
+    const uid = event.params.uid;
+    const status = String(after.status || '');
+    const prevStatus = String(before?.status || '');
+    if (status === prevStatus) return;
+
+    if (status === 'pending') {
+      const dedupKey = buildActivityDedupKey(uid, 'partner_application', ['pending']);
+      await writeProfileActivityDedup(dedupKey, {
+        userId: uid,
+        displayName: String(after.applicantName || 'Partner Applicant').slice(0, 80),
+        photoURL: '',
+        photoThumb: '',
+        eventType: 'partner_application',
+        title: activityTitleFor('partner_application'),
+        summary: sanitizePushText(
+          `${String(after.applicantName || 'Applicant')} uploaded ID, address proof & liveness video from ${String(after.city || after.district || 'Tamil Nadu')}.`
+        ),
+        changedFields: ['idProof', 'addressProof', 'livenessVideo'],
+        completionPercent: 100,
+        completionMissing: [],
+        district: String(after.district || '').slice(0, 60),
+        city: String(after.city || '').slice(0, 60),
+        locationPermitted: false,
+        approxLat: null,
+        approxLng: null,
+        languages: [],
+        interests: [],
+        emergencyContact: null,
+        accountCreatedAt: null,
+        profileUpdatedAt: FieldValue.serverTimestamp(),
+        dedupKey,
+        read: false,
+        source: 'backend',
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    } else if (status === 'approved' || status === 'rejected') {
+      const notifId = `vp_verif_${uid.slice(0, 14)}_${status}_${Math.floor(Date.now() / 60_000)}`;
+      const ref = db.doc(`notifications/${notifId}`);
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists) return;
+        tx.set(ref, {
+          userId: uid,
+          title:
+            status === 'approved'
+              ? 'Partner verification approved!'
+              : 'Partner verification needs update',
+          body: sanitizePushText(
+            status === 'approved'
+              ? 'Welcome! Your Partner Dashboard & listing are now unlocked.'
+              : String(after.rejectionReason || 'Please review the feedback and resubmit clear proofs.')
+          ),
+          type: 'approval',
+          targetScreen: status === 'approved' ? 'partner_dashboard' : 'partner_verification',
+          targetId: uid,
+          read: false,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      });
+    }
+  }
+);
+
+export const onBookingActivityNotify = onDocumentWritten('bookings/{bookingId}', async (event) => {
+  const before = event.data?.before?.data() as Record<string, unknown> | undefined;
+  const after = event.data?.after?.data() as Record<string, unknown> | undefined;
+  if (!after) return;
+
+  const bookingId = event.params.bookingId;
+  const status = String(after.status || '');
+  const prevStatus = String(before?.status || '');
+  const customerId = String(after.customerId || '');
+  const customerName = String(after.customerName || 'Customer');
+  const partnerName = String(after.partnerName || 'Partner');
+
+  if (!before) {
+    const dedupKey = buildActivityDedupKey(customerId || bookingId, 'booking_created', [bookingId]);
+    await writeProfileActivityDedup(dedupKey, {
+      userId: customerId || bookingId,
+      displayName: customerName.slice(0, 80),
+      photoURL: '',
+      photoThumb: '',
+      eventType: 'booking_created',
+      title: activityTitleFor('booking_created'),
+      summary: sanitizePushText(
+        `${customerName} requested ${String(after.activity || 'outing')} with ${partnerName} on ${String(after.date || '')}.`
+      ),
+      changedFields: [bookingId, 'created'],
+      completionPercent: 100,
+      completionMissing: [],
+      district: String(after.district || '').slice(0, 60),
+      city: String(after.city || '').slice(0, 60),
+      locationPermitted: false,
+      approxLat: null,
+      approxLng: null,
+      languages: [],
+      interests: [],
+      emergencyContact: null,
+      accountCreatedAt: null,
+      profileUpdatedAt: FieldValue.serverTimestamp(),
+      dedupKey,
+      read: false,
+      source: 'backend',
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    return;
+  }
+
+  if (status !== prevStatus && status) {
+    const dedupKey = buildActivityDedupKey(customerId || bookingId, 'booking_status', [bookingId, status]);
+    await writeProfileActivityDedup(dedupKey, {
+      userId: customerId || bookingId,
+      displayName: customerName.slice(0, 80),
+      photoURL: '',
+      photoThumb: '',
+      eventType: 'booking_status',
+      title: activityTitleFor('booking_status'),
+      summary: sanitizePushText(`${customerName} → ${partnerName} moved to ${status.replace(/_/g, ' ')}.`),
+      changedFields: [bookingId, status],
+      completionPercent: 100,
+      completionMissing: [],
+      district: String(after.district || '').slice(0, 60),
+      city: String(after.city || '').slice(0, 60),
+      locationPermitted: false,
+      approxLat: null,
+      approxLng: null,
+      languages: [],
+      interests: [],
+      emergencyContact: null,
+      accountCreatedAt: null,
+      profileUpdatedAt: FieldValue.serverTimestamp(),
+      dedupKey,
+      read: false,
+      source: 'backend',
+      createdAt: FieldValue.serverTimestamp(),
+    });
+  }
+});
+
+export const onPaymentSubmittedNotify = onDocumentWritten('payments/{bookingId}', async (event) => {
+  const before = event.data?.before?.data() as Record<string, unknown> | undefined;
+  const after = event.data?.after?.data() as Record<string, unknown> | undefined;
+  if (!after) return;
+
+  const status = String(after.status || '');
+  const prevStatus = String(before?.status || '');
+  if (status !== 'pending_verification' || (before && prevStatus === status)) return;
+
+  const bookingId = event.params.bookingId;
+  const customerId = String(after.customerId || bookingId);
+  const customerName = String(after.customerName || 'Customer');
+  const dedupKey = buildActivityDedupKey(customerId, 'payment_submitted', [bookingId]);
+  await writeProfileActivityDedup(dedupKey, {
+    userId: customerId,
+    displayName: customerName.slice(0, 80),
+    photoURL: '',
+    photoThumb: '',
+    eventType: 'payment_submitted',
+    title: activityTitleFor('payment_submitted'),
+    summary: sanitizePushText(
+      `${customerName} submitted payment proof (₹${Number(after.amount || 0)}) for ${String(after.partnerName || 'Partner')}.`
+    ),
+    changedFields: [bookingId, 'paymentProof'],
+    completionPercent: 100,
+    completionMissing: [],
+    district: '',
+    city: '',
+    locationPermitted: false,
+    approxLat: null,
+    approxLng: null,
+    languages: [],
+    interests: [],
+    emergencyContact: null,
+    accountCreatedAt: null,
+    profileUpdatedAt: FieldValue.serverTimestamp(),
+    dedupKey,
+    read: false,
+    source: 'backend',
+    createdAt: FieldValue.serverTimestamp(),
+  });
+});
+
+// ---------- 6. Manual Payment Verification Sync, Wallet/Receipt Automation & Incoming Call Push ----------
+
+export const onPaymentStatusChangeAutoProcess = onDocumentWritten(
+  'payments/{bookingId}',
+  async (event) => {
+    const before = event.data?.before?.data() as Record<string, unknown> | undefined;
+    const after = event.data?.after?.data() as Record<string, unknown> | undefined;
+    if (!after) return;
+
+    const bookingId = event.params.bookingId;
+    const status = String(after.status || '');
+    const prevStatus = String(before?.status || '');
+    const customerId = String(after.customerId || '');
+    const partnerId = String(after.partnerId || '');
+    const customerName = String(after.customerName || 'Customer');
+    const partnerName = String(after.partnerName || 'Partner');
+    const amount = Number(after.amount || 0);
+    const partnerEarning = Number(after.partnerEarning || Math.round(amount * 0.85));
+
+    if (status === 'pending_verification' && prevStatus !== 'pending_verification' && customerId) {
+      const notifRef = db.doc(`notifications/vp_pay_verif_${bookingId.slice(0, 20)}`);
+      await notifRef
+        .set(
+          {
+            userId: customerId,
+            title: 'Payment Verification',
+            body: "Your payment is being verified. We'll update you shortly.",
+            type: 'payment',
+            targetScreen: 'bookings',
+            targetId: bookingId,
+            read: false,
+            createdAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        )
+        .catch(() => undefined);
+      return;
+    }
+
+    if (status === 'approved' && after.walletCredited !== true) {
+      const payRef = db.doc(`payments/${bookingId}`);
+      const bookingRef = db.doc(`bookings/${bookingId}`);
+      const walletRef = db.doc(`wallets/${partnerId}`);
+      const receiptId = String(
+        after.receiptId ||
+          `VPR-${bookingId.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 12)}`
+      );
+      const receiptRef = db.doc(`receipts/${receiptId}`);
+
+      await db.runTransaction(async (tx) => {
+        const [freshPaySnap, bookSnap, walletSnap, receiptSnap] = await Promise.all([
+          tx.get(payRef),
+          tx.get(bookingRef),
+          partnerId ? tx.get(walletRef) : Promise.resolve(null),
+          tx.get(receiptRef),
+        ]);
+        const freshPay = (freshPaySnap.data() || {}) as Record<string, unknown>;
+        if (freshPay.walletCredited === true) return;
+
+        const book = (bookSnap.data() || {}) as Record<string, unknown>;
+        const paidAt = Number(freshPay.paidAt || Date.now());
+        const commissionAmount = Math.max(0, amount - partnerEarning);
+
+        tx.set(
+          payRef,
+          {
+            walletCredited: true,
+            receiptId,
+            paidAt,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        if (bookSnap.exists) {
+          tx.set(
+            bookingRef,
+            {
+              paymentStatus: 'approved',
+              status: String(book.status) === 'completed' ? 'completed' : 'confirmed',
+              receiptId,
+              paidAt,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+
+        if (partnerId && walletSnap) {
+          const w = (walletSnap.data() || {}) as Record<string, unknown>;
+          tx.set(
+            walletRef,
+            {
+              uid: partnerId,
+              partnerId,
+              partnerName,
+              availableBalance: Number(w.availableBalance || 0) + partnerEarning,
+              pendingBalance: Number(w.pendingBalance || 0),
+              frozenBalance: Number(w.frozenBalance || 0),
+              totalEarned: Number(w.totalEarned || 0) + partnerEarning,
+              totalWithdrawn: Number(w.totalWithdrawn || 0),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+
+        if (!receiptSnap.exists) {
+          tx.set(receiptRef, {
+            id: receiptId,
+            bookingId,
+            customerId,
+            customerName,
+            partnerId,
+            partnerName,
+            activity: String(book.activity || 'coffee'),
+            outingDate: String(book.date || ''),
+            outingStartTime: String(book.startTime || ''),
+            durationHours: Number(book.durationHours || 1),
+            meetingPlace: String(book.meetingPlace || ''),
+            city: String(book.city || ''),
+            district: String(book.district || ''),
+            amount,
+            platformFee: commissionAmount,
+            partnerEarning,
+            paymentStatus: 'PAID',
+            transactionRef: String(freshPay.utrNumber || bookingId),
+            verificationMethod: 'admin_manual_utr',
+            upiIdUsed: String(freshPay.upiIdUsed || ''),
+            issuedAtIso: new Date(paidAt).toISOString().replace('T', ' ').slice(0, 19) + ' UTC',
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        if (customerId) {
+          tx.set(
+            db.doc(`notifications/vp_paid_cust_${bookingId.slice(0, 20)}`),
+            {
+              userId: customerId,
+              title: 'Payment Successful',
+              body: 'Payment received successfully! Your booking is confirmed.',
+              type: 'payment',
+              targetScreen: 'bookings',
+              targetId: bookingId,
+              read: false,
+              createdAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+        if (partnerId) {
+          tx.set(
+            db.doc(`notifications/vp_paid_part_${bookingId.slice(0, 20)}`),
+            {
+              userId: partnerId,
+              title: 'New Booking Confirmed',
+              body: 'You have received a new booking!',
+              type: 'booking',
+              targetScreen: 'partner_dashboard',
+              targetId: bookingId,
+              read: false,
+              createdAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+
+        const msgPayRef = db.doc(`bookings/${bookingId}/messages/sys_${bookingId}_payment_confirmed`);
+        const msgBookRef = db.doc(`bookings/${bookingId}/messages/sys_${bookingId}_booking_approved`);
+        tx.set(
+          msgPayRef,
+          {
+            bookingId,
+            senderId: 'system',
+            senderName: 'VeloPal System',
+            text: `Payment confirmed (₹${amount}) — Receipt ${receiptId}`,
+            isSystem: true,
+            systemKey: 'payment_confirmed',
+            createdAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        tx.set(
+          msgBookRef,
+          {
+            bookingId,
+            senderId: 'system',
+            senderName: 'VeloPal System',
+            text: 'Booking approved — Chat, voice & video calling are now active.',
+            isSystem: true,
+            systemKey: 'booking_approved',
+            createdAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      });
+    } else if (status === 'rejected' && prevStatus !== 'rejected' && customerId) {
+      await db
+        .doc(`notifications/vp_pay_fail_${bookingId.slice(0, 20)}`)
+        .set(
+          {
+            userId: customerId,
+            title: 'Payment Failed',
+            body: String(after.rejectionReason || 'Payment verification failed. Please retry in My Bookings.'),
+            type: 'payment',
+            targetScreen: 'bookings',
+            targetId: bookingId,
+            read: false,
+            createdAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        )
+        .catch(() => undefined);
+    }
+  }
+);
+
+export const onCallCreatedNotify = onDocumentCreated('calls/{callId}', async (event) => {
+  const data = event.data?.data() as Record<string, unknown> | undefined;
+  if (!data) return;
+  if (String(data.status || '') !== 'ringing') return;
+
+  const callId = event.params.callId;
+  const callerId = String(data.callerId || '').trim();
+  const calleeId = String(data.calleeId || '').trim();
+  const callerName = String(data.callerName || 'VeloPal Member').trim();
+  const callType = String(data.type || data.callType || 'audio') === 'video' ? 'video' : 'audio';
+  if (!calleeId) return;
+
+  // Enforce callee block list server-side without exposing blockedCallers lists across users
+  const calleeSnap = await db.doc(`users/${calleeId}`).get().catch(() => null);
+  const blockedList = Array.isArray(calleeSnap?.data()?.blockedCallers)
+    ? (calleeSnap!.data()!.blockedCallers as string[])
+    : [];
+  if (callerId && blockedList.includes(callerId)) {
+    await db
+      .doc(`calls/${callId}`)
+      .update({
+        status: 'declined',
+        endedBy: calleeId,
+        endedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+      .catch(() => undefined);
+    return;
+  }
+
+  await db
+    .doc(`notifications/vp_call_${callId.slice(0, 24)}`)
+    .set(
+      {
+        userId: calleeId,
+        title: `Incoming ${callType === 'video' ? 'Video' : 'Voice'} Call`,
+        body: sanitizePushText(`${callerName} is calling you on VeloPal`),
+        type: 'call',
+        callType,
+        targetScreen: 'chat',
+        targetId: callId,
+        read: false,
+        createdAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    )
+    .catch(() => undefined);
+});
+
+export const onAnnouncementCreatedBroadcast = onDocumentCreated(
+  'announcements/{annId}',
+  async (event) => {
+    const data = event.data?.data() as Record<string, unknown> | undefined;
+    if (!data) return;
+
+    const annId = event.params.annId;
+    const title = sanitizePushText(String(data.title || 'VeloPal Update'));
+    const body = sanitizePushText(String(data.body || 'Check out what is new on VeloPal!'));
+    const targetDistrict = norm(String(data.targetDistrict || ''));
+    const category = String(data.category || 'announcement');
+
+    const usersSnap = await db.collection('users').limit(500).get();
+    const tasks: Promise<unknown>[] = [];
+    let sentCount = 0;
+
+    for (const userDoc of usersSnap.docs) {
+      const uid = userDoc.id;
+      const u = userDoc.data();
+      const prefs = (u.notificationPrefs || {}) as Prefs;
+      if (isQuietInIst(prefs)) continue;
+      if (targetDistrict && norm(String(u.district || '')) !== targetDistrict) continue;
+
+      const notifRef = db.doc(`notifications/vp_ann_${annId.slice(0, 16)}_${uid.slice(0, 12)}`);
+      sentCount += 1;
+      tasks.push(
+        notifRef
+          .set(
+            {
+              userId: uid,
+              title,
+              body,
+              type: category === 'partner_update' ? 'partner' : 'fun',
+              targetScreen: 'home',
+              targetId: annId,
+              read: false,
+              createdAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          )
+          .catch(() => undefined)
+      );
+    }
+
+    await Promise.all(tasks);
+    await event.data?.ref
+      .update({ sentCount, updatedAt: FieldValue.serverTimestamp() })
+      .catch(() => undefined);
+  }
+);
+
+function parseIstBookingStartMs(dateStr?: string, timeStr?: string): number | null {
+  if (!dateStr || !timeStr) return null;
+  const parsed = Date.parse(`${dateStr.trim()}T${timeStr.trim()}:00+05:30`);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * 7. Attendance Reminder & Automatic No-Show Detector:
+ * Runs every 5 minutes. Sends 30m pre-meeting check-in reminders and flags
+ * confirmed bookings missing partner check-in past the configured grace period.
+ * Strictly exempts customer cancellations, active SOS emergencies, and already checked-in partners.
+ */
+export const monitorBookingAttendanceAndNoShow = onSchedule(
+  {
+    schedule: 'every 5 minutes',
+    timeZone: 'Asia/Kolkata',
+  },
+  async () => {
+    const nowMs = Date.now();
+    const settingsSnap = await db.doc('settings/platform').get().catch(() => null);
+    const graceMinutes = Math.max(
+      5,
+      Math.min(120, Number(settingsSnap?.data()?.noShowGraceMinutes || 15))
+    );
+
+    const [confirmedSnap, sosSnap] = await Promise.all([
+      db.collection('bookings').where('status', '==', 'confirmed').limit(200).get(),
+      db.collection('sos_alerts').where('status', '!=', 'resolved').limit(50).get(),
+    ]);
+
+    const activeSosBookingIds = new Set<string>();
+    const activeSosUserIds = new Set<string>();
+    sosSnap.docs.forEach((d) => {
+      const s = d.data();
+      if (s.bookingId) activeSosBookingIds.add(String(s.bookingId));
+      if (s.userId) activeSosUserIds.add(String(s.userId));
+    });
+
+    const tasks: Promise<unknown>[] = [];
+
+    for (const bookDoc of confirmedSnap.docs) {
+      const b = bookDoc.data();
+      const bookingId = bookDoc.id;
+      const startMs = parseIstBookingStartMs(String(b.date || ''), String(b.startTime || ''));
+      if (!startMs) continue;
+
+      const customerId = String(b.customerId || '');
+      const partnerId = String(b.partnerId || '');
+
+      // A. Pre-meeting 30-min check-in reminder
+      if (
+        !b.reminder30Sent &&
+        startMs - nowMs > 0 &&
+        startMs - nowMs <= 35 * 60_000
+      ) {
+        tasks.push(
+          bookDoc.ref
+            .update({ reminder30Sent: true, updatedAt: FieldValue.serverTimestamp() })
+            .then(() =>
+              Promise.all([
+                customerId
+                  ? db.doc(`notifications/vp_rem30_cust_${bookingId.slice(0, 18)}`).set(
+                      {
+                        userId: customerId,
+                        title: 'Outing starting soon',
+                        body: `Your outing with ${String(b.partnerName || 'Partner')} starts at ${String(b.startTime || '')} (${String(b.meetingPlace || 'meeting spot')}).`,
+                        type: 'booking',
+                        targetScreen: 'bookings',
+                        targetId: bookingId,
+                        read: false,
+                        createdAt: FieldValue.serverTimestamp(),
+                      },
+                      { merge: true }
+                    )
+                  : Promise.resolve(),
+                partnerId
+                  ? db.doc(`notifications/vp_rem30_part_${bookingId.slice(0, 18)}`).set(
+                      {
+                        userId: partnerId,
+                        title: 'Check-in opens soon',
+                        body: `Remember to tap "Check in at spot" for your ${String(b.startTime || '')} booking with ${String(b.customerName || 'Customer')}.`,
+                        type: 'booking',
+                        targetScreen: 'bookings',
+                        targetId: bookingId,
+                        read: false,
+                        createdAt: FieldValue.serverTimestamp(),
+                      },
+                      { merge: true }
+                    )
+                  : Promise.resolve(),
+              ])
+            )
+            .catch(() => undefined)
+        );
+      }
+
+      // B. Automatic No-Show verification trigger after grace window
+      if (b.cancelledBy === 'customer' || b.disputeFrozen) continue;
+      if (b.partnerCheckedInAt || b.arrivedPartner) continue;
+      if (b.noShowStatus && b.noShowStatus !== 'none') continue;
+      if (
+        activeSosBookingIds.has(bookingId) ||
+        activeSosUserIds.has(partnerId) ||
+        activeSosUserIds.has(customerId)
+      ) {
+        continue;
+      }
+
+      const deadlineMs = startMs + graceMinutes * 60_000;
+      if (nowMs < deadlineMs) continue;
+
+      tasks.push(
+        db
+          .runTransaction(async (tx) => {
+            const fresh = await tx.get(bookDoc.ref);
+            const fb = fresh.data() || {};
+            if (
+              fb.status !== 'confirmed' ||
+              fb.partnerCheckedInAt ||
+              fb.arrivedPartner ||
+              (fb.noShowStatus && fb.noShowStatus !== 'none')
+            ) {
+              return;
+            }
+            const reason = `Partner missed scheduled check-in past ${graceMinutes}-minute grace window.`;
+            tx.update(bookDoc.ref, {
+              noShowStatus: 'no_show_pending',
+              noShowDetectedAt: nowMs,
+              noShowReason: reason,
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+
+            if (customerId) {
+              tx.set(
+                db.doc(`notifications/vp_ns_cust_${bookingId.slice(0, 18)}`),
+                {
+                  userId: customerId,
+                  title: 'Partner No-Show Detected',
+                  body: 'Your partner did not attend the scheduled booking. Full refund review is underway.',
+                  type: 'refund',
+                  targetScreen: 'bookings',
+                  targetId: bookingId,
+                  read: false,
+                  createdAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+            }
+            if (partnerId) {
+              tx.set(
+                db.doc(`notifications/vp_ns_part_${bookingId.slice(0, 18)}`),
+                {
+                  userId: partnerId,
+                  title: 'Missed Scheduled Booking',
+                  body: 'You missed your scheduled booking. Your attendance record requires review.',
+                  type: 'booking',
+                  targetScreen: 'bookings',
+                  targetId: bookingId,
+                  read: false,
+                  createdAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+            }
+            tx.set(
+              db.doc(`admin_profile_activity/vp_ns_adm_${bookingId.slice(0, 18)}`),
+              {
+                userId: partnerId || bookingId,
+                displayName: String(b.partnerName || 'Partner').slice(0, 80),
+                photoURL: '',
+                photoThumb: '',
+                eventType: 'booking_status',
+                title: 'Partner No-Show Reported',
+                summary: 'A partner no-show has been reported. Review the booking.',
+                changedFields: [bookingId, 'no_show_pending'],
+                completionPercent: 100,
+                completionMissing: [],
+                district: String(b.district || '').slice(0, 60),
+                city: String(b.city || '').slice(0, 60),
+                locationPermitted: false,
+                approxLat: null,
+                approxLng: null,
+                languages: [],
+                interests: [],
+                emergencyContact: null,
+                accountCreatedAt: null,
+                profileUpdatedAt: FieldValue.serverTimestamp(),
+                dedupKey: `vp_ns_adm_${bookingId.slice(0, 18)}`,
+                read: false,
+                source: 'backend',
+                createdAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
+          })
+          .catch(() => undefined)
+      );
+    }
+
+    await Promise.all(tasks);
+  }
+);
+
+/**
+ * 7. Companion Rating Aggregation:
+ * Recomputes ratingAvg & ratingCount on partners/{toUid} and users/{toUid} whenever a review is created,
+ * and notifies the reviewed companion/user.
+ */
+export const onReviewCreatedAggregate = onDocumentCreated('reviews/{reviewId}', async (event) => {
+  const data = event.data?.data() as Record<string, unknown> | undefined;
+  if (!data) return;
+
+  const toUid = String(data.toUid || '').trim();
+  const fromName = String(data.fromName || 'VeloPal Member').trim();
+  const bookingId = String(data.bookingId || '').trim();
+  const rating = Math.min(5, Math.max(1, Math.round(Number(data.rating || 5))));
+  if (!toUid) return;
+
+  const snap = await db.collection('reviews').where('toUid', '==', toUid).get();
+  let total = 0;
+  let count = 0;
+  let partnerTotal = 0;
+  let partnerCount = 0;
+
+  for (const d of snap.docs) {
+    const r = d.data();
+    const val = Number(r.rating);
+    if (!Number.isFinite(val) || val < 1 || val > 5) continue;
+    total += val;
+    count += 1;
+    if (!r.role || r.role === 'customer_to_partner') {
+      partnerTotal += val;
+      partnerCount += 1;
+    }
+  }
+
+  const avg = count > 0 ? Math.round((total / count) * 10) / 10 : 0;
+  const partnerAvg = partnerCount > 0 ? Math.round((partnerTotal / partnerCount) * 10) / 10 : avg;
+
+  await db
+    .doc(`users/${toUid}`)
+    .set(
+      {
+        ratingAvg: avg,
+        ratingCount: count,
+        flaggedLowRating: count >= 3 && avg < 3.5,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    )
+    .catch(() => undefined);
+
+  const partnerRef = db.doc(`partners/${toUid}`);
+  const partnerSnap = await partnerRef.get().catch(() => null);
+  if (partnerSnap?.exists) {
+    await partnerRef
+      .update({
+        ratingAvg: partnerAvg,
+        ratingCount: partnerCount > 0 ? partnerCount : count,
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+      .catch(() => undefined);
+  }
+
+  await db
+    .doc(`notifications/vp_rev_${event.params.reviewId.slice(0, 24)}`)
+    .set(
+      {
+        userId: toUid,
+        title: `New ${rating}★ review received`,
+        body: sanitizePushText(`${fromName} left a ${rating}-star review on your completed outing.`),
+        type: 'booking',
+        targetScreen: data.role === 'customer_to_partner' ? 'partner_dashboard' : 'bookings',
+        targetId: bookingId,
+        read: false,
+        createdAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    )
+    .catch(() => undefined);
+});
+
+
 

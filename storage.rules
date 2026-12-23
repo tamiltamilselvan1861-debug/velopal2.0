@@ -11,19 +11,33 @@ service firebase.storage {
     }
 
     // Single verified admin Google account.
-    // Replace ADMIN_EMAIL_HERE with your real Gmail matching VITE_ADMIN_EMAIL.
     function isAdmin() {
       return request.auth != null
-        && request.auth.token.email == "ADMIN_EMAIL_HERE"
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == "tamiltamilselvan301@gmail.com"
         && request.auth.token.email_verified == true
         && request.auth.token.firebase.sign_in_provider == "google.com";
+    }
+
+    // User profile photos: signed-in read, strictly owner or admin write/delete
+    match /users/{uid}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && (request.auth.uid == uid || isAdmin())
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if isSignedIn() && (request.auth.uid == uid || isAdmin());
     }
 
     // Verification files: strictly owner upload/read and admin read/delete
     match /verifications/{uid}/{fileName} {
       allow read: if isSignedIn() && (request.auth.uid == uid || isAdmin());
       allow write: if isSignedIn() && request.auth.uid == uid
-        && request.resource.size < 10 * 1024 * 1024;
+        && request.resource.size < 10 * 1024 * 1024
+        && (
+          request.resource.contentType.matches('image/.*')
+          || request.resource.contentType == 'application/pdf'
+          || request.resource.contentType.matches('video/.*')
+        );
       allow delete: if isAdmin();
     }
 
@@ -36,12 +50,27 @@ service firebase.storage {
       allow delete: if isAdmin();
     }
 
-    // Payment screenshots: strictly admin read; authenticated customer upload only
+    // Payment proofs (JPG, PNG, PDF): owner-scoped path so uploading customer can fetch download URL; strictly private to owner & Admin
+    match /payments/{bookingId}/{uid}/{fileName} {
+      allow read: if isSignedIn() && (isAdmin() || request.auth.uid == uid);
+      allow write: if isSignedIn() && request.auth.uid == uid
+        && request.resource.size < 8 * 1024 * 1024
+        && (
+          request.resource.contentType.matches('image/.*')
+          || request.resource.contentType == 'application/pdf'
+        );
+      allow delete: if isAdmin();
+    }
+
+    // Legacy payment proofs path: strictly admin read; authenticated customer upload only
     match /payments/{bookingId}/{fileName} {
       allow read: if isAdmin();
       allow write: if isSignedIn()
-        && request.resource.size < 2 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*');
+        && request.resource.size < 8 * 1024 * 1024
+        && (
+          request.resource.contentType.matches('image/.*')
+          || request.resource.contentType == 'application/pdf'
+        );
       allow delete: if isAdmin();
     }
   }

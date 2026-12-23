@@ -132,6 +132,88 @@
   pointer-events: none;
 }
 
+/* iOS 26-inspired Liquid Glass surfaces scoped strictly to Admin UI */
+.admin-glass-surface {
+  position: relative;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.78) 0%, rgba(238, 244, 255, 0.54) 100%);
+  backdrop-filter: blur(22px) saturate(210%) brightness(1.06);
+  -webkit-backdrop-filter: blur(22px) saturate(210%) brightness(1.06);
+  box-shadow:
+    0 24px 52px -22px rgba(30, 58, 138, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.36);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+}
+
+.dark .admin-glass-surface {
+  background: linear-gradient(155deg, rgba(22, 31, 56, 0.72) 0%, rgba(10, 16, 36, 0.56) 100%);
+  box-shadow:
+    0 28px 60px -22px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(34, 211, 238, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.admin-glass-rail {
+  position: relative;
+  background: linear-gradient(170deg, rgba(255, 255, 255, 0.8) 0%, rgba(241, 245, 255, 0.56) 100%);
+  backdrop-filter: blur(20px) saturate(200%);
+  -webkit-backdrop-filter: blur(20px) saturate(200%);
+  box-shadow:
+    0 20px 44px -20px rgba(30, 64, 175, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.75);
+}
+
+.dark .admin-glass-rail {
+  background: linear-gradient(170deg, rgba(17, 25, 48, 0.76) 0%, rgba(9, 13, 28, 0.62) 100%);
+  box-shadow:
+    0 24px 52px -20px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+/* iOS 26-inspired Liquid Glass surfaces scoped strictly to Admin UI */
+.admin-glass-surface {
+  position: relative;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.78) 0%, rgba(238, 244, 255, 0.54) 100%);
+  backdrop-filter: blur(22px) saturate(210%) brightness(1.06);
+  -webkit-backdrop-filter: blur(22px) saturate(210%) brightness(1.06);
+  box-shadow:
+    0 24px 52px -22px rgba(30, 58, 138, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.36);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+}
+
+.dark .admin-glass-surface {
+  background: linear-gradient(155deg, rgba(22, 31, 56, 0.72) 0%, rgba(10, 16, 36, 0.56) 100%);
+  box-shadow:
+    0 28px 60px -22px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(34, 211, 238, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.admin-glass-rail {
+  position: relative;
+  background: linear-gradient(170deg, rgba(255, 255, 255, 0.8) 0%, rgba(241, 245, 255, 0.56) 100%);
+  backdrop-filter: blur(20px) saturate(200%);
+  -webkit-backdrop-filter: blur(20px) saturate(200%);
+  box-shadow:
+    0 20px 44px -20px rgba(30, 64, 175, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.75);
+}
+
+.dark .admin-glass-rail {
+  background: linear-gradient(170deg, rgba(17, 25, 48, 0.76) 0%, rgba(9, 13, 28, 0.62) 100%);
+  box-shadow:
+    0 24px 52px -20px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
 /* Adaptive scrim behind text on bright blobs */
 .glass-scrim {
   background: var(--scrim-surface);

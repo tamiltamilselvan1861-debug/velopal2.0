@@ -16,6 +16,12 @@ import {
   LockSimple,
   CaretRight,
   Bell,
+  Receipt,
+  QrCode,
+  Lifebuoy,
+  EnvelopeOpen,
+  EnvelopeSimple,
+  Siren,
 } from '@phosphor-icons/react';
 import {
   collection,
@@ -24,12 +30,13 @@ import {
   limit,
   onSnapshot,
   doc,
+  getDoc,
   updateDoc,
   deleteDoc,
   setDoc,
   serverTimestamp,
 } from 'firebase/firestore';
-import { db, getFirebaseRuntimeDebug, signOutUser } from '../../lib/firebase';
+import { auth, db, getFirebaseRuntimeDebug, signOutUser } from '../../lib/firebase';
 import { buildProfileSnapshotFromUser, emitAdminProfileActivity } from '../../lib/profileActivity';
 import {
   AGENCY_LINE,
@@ -38,10 +45,11 @@ import {
   TERMS_SECTIONS,
 } from '../../constants/config';
 import { getEnvAuditList } from '../../constants/env';
-import type { AppNotification, SubPage, UserMode, UserProfile } from '../../types';
+import type { AppNotification, ReceiptRecord, SosAlert, SubPage, UserMode, UserProfile } from '../../types';
 import { EmptyState, GlassPanel, StatusLabel, VerifiedTick } from '../glass/GlassUI';
 import { GlassButton } from '../glass/GlassButton';
 import { ThemeToggle } from '../glass/SpecialButtons';
+import { downloadReceiptPdf } from '../../lib/receiptPdf';
 
 import {
   BellRinging,
@@ -54,12 +62,18 @@ import {
 } from '@phosphor-icons/react';
 import {
   DEFAULT_NOTIFICATION_PREFS,
-  DEFAULT_SOUND_PREFS,
   SOUND_TUNES,
+  normalizeSoundPrefs,
   playNotificationSound,
   previewTune,
   unlockAudio,
 } from '../../lib/sound';
+import {
+  readCachedSoundPrefs,
+  saveUserNotificationPrefs,
+  saveUserSoundPrefs,
+} from '../../lib/soundPrefsStore';
+import { formatActivityDateTime } from '../../lib/profileActivity';
 import {
   buildLocalizedPushCopy,
   createAppNotification,
@@ -71,9 +85,17 @@ import { requestNotificationPermission } from '../../lib/permissions';
 import {
   DAILY_SMART_LIMIT_OPTIONS,
   NEARBY_RADIUS_OPTIONS_KM,
+  classifyNotificationCategory,
   syncPermittedApproxLocation,
+  type NotificationCategory,
 } from '../../lib/smartNotifications';
-import { computeProfileCompleteness } from '../../utils/logic';
+import {
+  computeProfileCompleteness,
+  formatINR,
+  isValidIndianPhone,
+  normalizePhoneNumber,
+  sanitizeErrorMessage,
+} from '../../utils/logic';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
 import { GlassFilterPills } from '../glass/AdminPrimitives';
 import type { NotificationPrefs, SoundPrefs, SoundTuneId } from '../../types';
@@ -93,9 +115,12 @@ export const ProfilePage: React.FC<{
   const customerItems: Array<{ label: string; icon: React.ReactNode; onClick: () => void; locked?: boolean }> = [
     { label: 'My Profile & Edit', icon: <UserCircleGear size={20} weight="duotone" />, onClick: () => onOpenSubPage('profile_edit') },
     { label: 'My Bookings', icon: <CalendarCheck size={20} weight="duotone" />, onClick: onGoBookings },
+    { label: 'UPI Auto-Verify', icon: <QrCode size={20} weight="duotone" />, onClick: () => onOpenSubPage('upi_auto_verify') },
+    { label: 'Payment Receipts', icon: <Receipt size={20} weight="duotone" />, onClick: () => onOpenSubPage('receipts') },
+    { label: 'Support & Help', icon: <Lifebuoy size={20} weight="duotone" />, onClick: () => onOpenSubPage('support') },
     { label: 'Permissions', icon: <SlidersHorizontal size={20} weight="duotone" />, onClick: () => onOpenSubPage('permissions') },
     { label: 'Terms & Conditions', icon: <FileText size={20} weight="duotone" />, onClick: () => onOpenSubPage('terms') },
-    { label: 'Emergency Contact', icon: <PhoneCall size={20} weight="duotone" />, onClick: () => onOpenSubPage('emergency') },
+    { label: 'Emergency Contact & Safety', icon: <PhoneCall size={20} weight="duotone" />, onClick: () => onOpenSubPage('emergency') },
     { label: 'Become a Partner', icon: <Handshake size={20} weight="duotone" />, onClick: () => onChangeMode('partner') },
   ];
 
@@ -124,9 +149,10 @@ export const ProfilePage: React.FC<{
       icon: <IdentificationCard size={20} weight="duotone" />,
       onClick: () => onOpenSubPage('partner_verification'),
     },
+    { label: 'Support & Help', icon: <Lifebuoy size={20} weight="duotone" />, onClick: () => onOpenSubPage('support') },
     { label: 'Permissions', icon: <SlidersHorizontal size={20} weight="duotone" />, onClick: () => onOpenSubPage('permissions') },
     { label: 'Terms & Conditions', icon: <FileText size={20} weight="duotone" />, onClick: () => onOpenSubPage('terms') },
-    { label: 'Emergency Contact', icon: <PhoneCall size={20} weight="duotone" />, onClick: () => onOpenSubPage('emergency') },
+    { label: 'Emergency Contact & Safety', icon: <PhoneCall size={20} weight="duotone" />, onClick: () => onOpenSubPage('emergency') },
   ];
 
   const menu = mode === 'customer' ? customerItems : partnerItems;
@@ -261,26 +287,44 @@ export const ProfilePage: React.FC<{
 export const NotificationsPage: React.FC<{
   userProfile: UserProfile;
   showToast: (msg: string, tone?: 'info' | 'success' | 'error', actionLabel?: string, onAction?: () => void) => void;
-}> = ({ userProfile, showToast }) => {
+  onOpenTarget?: (notif: AppNotification) => void;
+}> = ({ userProfile, showToast, onOpenTarget }) => {
   const [items, setItems] = useState<AppNotification[]>([]);
-  const [filter, setFilter] = useState<'all' | 'unread'>('all');
+  const [filter, setFilter] = useState<NotificationCategory>('all');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
   useEffect(() => {
     const q = query(
       collection(db, 'notifications'),
       where('userId', '==', userProfile.uid),
-      limit(30)
+      limit(60)
     );
     const unsub = onSnapshot(q, (snap) => {
       const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AppNotification, 'id'>) }));
       list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
       setItems(list);
+    }, () => {
+      setItems([]);
     });
     return unsub;
   }, [userProfile.uid]);
 
-  const visible = filter === 'unread' ? items.filter((i) => !i.read) : items;
+  const counts = {
+    all: items.length,
+    unread: items.filter((i) => !i.read).length,
+    bookings: items.filter((i) => classifyNotificationCategory(i) === 'bookings').length,
+    partner: items.filter((i) => classifyNotificationCategory(i) === 'partner').length,
+    approvals: items.filter((i) => classifyNotificationCategory(i) === 'approvals').length,
+    payments: items.filter((i) => classifyNotificationCategory(i) === 'payments').length,
+    support: items.filter((i) => classifyNotificationCategory(i) === 'support').length,
+    fun: items.filter((i) => classifyNotificationCategory(i) === 'fun').length,
+  };
+
+  const visible = items.filter((i) => {
+    if (filter === 'all') return true;
+    if (filter === 'unread') return !i.read;
+    return classifyNotificationCategory(i) === filter;
+  });
 
   const markAllRead = async () => {
     try {
@@ -289,6 +333,14 @@ export const NotificationsPage: React.FC<{
       showToast('All marked as read.', 'success');
     } catch {
       showToast('Could not mark notifications as read.', 'error');
+    }
+  };
+
+  const toggleReadStatus = async (notif: AppNotification) => {
+    try {
+      await updateDoc(doc(db, 'notifications', notif.id), { read: !notif.read });
+    } catch {
+      showToast('Could not update notification status.', 'error');
     }
   };
 
@@ -313,16 +365,31 @@ export const NotificationsPage: React.FC<{
     }
   };
 
+  const categoryLabel: Record<Exclude<NotificationCategory, 'all' | 'unread'>, string> = {
+    bookings: 'Bookings',
+    partner: 'Partner',
+    approvals: 'Approvals',
+    payments: 'Payments',
+    support: 'Support & Safety',
+    fun: 'Fun',
+  };
+
   return (
     <div className="flex flex-col gap-4">
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <GlassFilterPills
           layoutId="vp-notif-filter"
           value={filter}
-          onChange={setFilter}
+          onChange={(v) => setFilter(v as NotificationCategory)}
           options={[
-            { id: 'all', label: 'All' },
-            { id: 'unread', label: 'Unread' },
+            { id: 'all', label: 'All', count: counts.all },
+            { id: 'unread', label: 'Unread', count: counts.unread },
+            { id: 'bookings', label: 'Bookings', count: counts.bookings },
+            { id: 'partner', label: 'Partner', count: counts.partner },
+            { id: 'approvals', label: 'Approvals', count: counts.approvals },
+            { id: 'payments', label: 'Payments', count: counts.payments },
+            { id: 'support', label: 'Support', count: counts.support },
+            { id: 'fun', label: 'Fun', count: counts.fun },
           ]}
         />
         {items.some((i) => !i.read) && (
@@ -363,38 +430,63 @@ export const NotificationsPage: React.FC<{
         <EmptyState
           icon={<Bell size={30} weight="duotone" />}
           title="All caught up"
-          subtitle="Updates about bookings, payments, and verification will appear here."
+          subtitle="Updates about bookings, payments, approvals, support, and safety will appear here."
         />
       ) : (
         <div className="flex flex-col gap-2.5">
-          {visible.map((n) => (
-            <GlassPanel key={n.id} className="p-4 flex items-start justify-between gap-3">
-              <div
-                className="flex-1 min-w-0 cursor-pointer"
-                onClick={async () => {
-                  if (!n.read) await updateDoc(doc(db, 'notifications', n.id), { read: true });
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  toggleSelect(n.id);
-                }}
-              >
-                <div className="flex items-center gap-2">
-                  {!n.read && <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shrink-0" />}
-                  <p className="text-sm font-extrabold text-slate-900 dark:text-white truncate">{n.title}</p>
+          {visible.map((n) => {
+            const cat = classifyNotificationCategory(n);
+            return (
+              <GlassPanel key={n.id} className="p-4 flex items-start justify-between gap-2.5">
+                <button
+                  type="button"
+                  className="flex-1 min-w-0 text-left cursor-pointer glass-focus rounded-xl"
+                  onClick={async () => {
+                    if (!n.read) {
+                      updateDoc(doc(db, 'notifications', n.id), { read: true }).catch(() => {});
+                    }
+                    onOpenTarget?.(n);
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    toggleSelect(n.id);
+                  }}
+                >
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {!n.read && <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shrink-0" />}
+                    <p className="text-sm font-extrabold text-slate-900 dark:text-white leading-snug">{n.title}</p>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/30 dark:bg-white/10 text-slate-700 dark:text-white/75 border border-white/25">
+                      {categoryLabel[cat]}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-white/75 mt-1">{n.body}</p>
+                  <div className="flex items-center gap-2 mt-1.5 text-[10px] font-semibold text-slate-500 dark:text-white/55 tabular-nums">
+                    <span>{formatActivityDateTime(n.createdAt)}</span>
+                    <span className="text-pink-600 dark:text-cyan-300 font-bold">Tap to open</span>
+                  </div>
+                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    aria-label={n.read ? `Mark ${n.title} as unread` : `Mark ${n.title} as read`}
+                    title={n.read ? 'Mark unread' : 'Mark read'}
+                    onClick={() => toggleReadStatus(n)}
+                    className="w-10 h-10 rounded-full liquid-glass flex items-center justify-center text-slate-700 dark:text-white/80 cursor-pointer shrink-0"
+                  >
+                    {n.read ? <EnvelopeSimple size={16} weight="duotone" /> : <EnvelopeOpen size={16} weight="duotone" />}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete notification ${n.title}`}
+                    onClick={() => deleteNotification(n)}
+                    className="w-10 h-10 rounded-full liquid-glass flex items-center justify-center text-rose-500 cursor-pointer shrink-0"
+                  >
+                    <Trash size={16} weight="duotone" />
+                  </button>
                 </div>
-                <p className="text-xs text-slate-600 dark:text-white/75 mt-1">{n.body}</p>
-              </div>
-              <button
-                type="button"
-                aria-label={`Delete notification ${n.title}`}
-                onClick={() => deleteNotification(n)}
-                className="w-10 h-10 rounded-full liquid-glass flex items-center justify-center text-rose-500 cursor-pointer shrink-0"
-              >
-                <Trash size={16} weight="duotone" />
-              </button>
-            </GlassPanel>
-          ))}
+              </GlassPanel>
+            );
+          })}
         </div>
       )}
     </div>
@@ -434,37 +526,65 @@ export const SettingsPage: React.FC<{
     ...DEFAULT_NOTIFICATION_PREFS,
     ...(userProfile.notificationPrefs || {}),
   });
-  const [soundPrefs, setSoundPrefs] = useState<SoundPrefs>({
-    ...DEFAULT_SOUND_PREFS,
-    ...(userProfile.soundPrefs || {}),
-  });
+  const [soundPrefs, setSoundPrefs] = useState<SoundPrefs>(() =>
+    normalizeSoundPrefs(userProfile.soundPrefs || readCachedSoundPrefs(userProfile.uid))
+  );
   const [testingPush, setTestingPush] = useState(false);
   const [syncingLoc, setSyncingLoc] = useState(false);
+  const [savingSound, setSavingSound] = useState(false);
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   );
 
+  // Sync preferences when user switches accounts or Firestore hydrates saved values
+  useEffect(() => {
+    setNotifPrefs({
+      ...DEFAULT_NOTIFICATION_PREFS,
+      ...(userProfile.notificationPrefs || {}),
+    });
+  }, [userProfile.uid, userProfile.notificationPrefs]);
+
+  useEffect(() => {
+    setSoundPrefs(
+      normalizeSoundPrefs(userProfile.soundPrefs || readCachedSoundPrefs(userProfile.uid))
+    );
+  }, [
+    userProfile.uid,
+    userProfile.soundPrefs?.enabled,
+    userProfile.soundPrefs?.volume,
+    userProfile.soundPrefs?.tune,
+    userProfile.soundPrefs?.vibrate,
+  ]);
+
   const persistNotifPrefs = async (next: NotificationPrefs) => {
-    setNotifPrefs(next);
-    try {
-      await updateDoc(doc(db, 'users', userProfile.uid), {
-        notificationPrefs: next,
-        updatedAt: serverTimestamp(),
-      });
-    } catch {
-      showToast('Could not save notification preferences.', 'error');
+    const prev = notifPrefs;
+    const res = await saveUserNotificationPrefs(userProfile, next);
+    if (res.ok && res.data) {
+      setNotifPrefs(res.data);
+      showToast('Notification preferences saved.', 'success');
+    } else {
+      setNotifPrefs(prev);
+      showToast(res.error || 'Could not save notification preferences.', 'error');
     }
   };
 
   const persistSoundPrefs = async (next: SoundPrefs) => {
-    setSoundPrefs(next);
+    const prevConfirmed = normalizeSoundPrefs(
+      userProfile.soundPrefs || readCachedSoundPrefs(userProfile.uid) || soundPrefs
+    );
+    const normalized = normalizeSoundPrefs(next);
+    setSavingSound(true);
     try {
-      await updateDoc(doc(db, 'users', userProfile.uid), {
-        soundPrefs: next,
-        updatedAt: serverTimestamp(),
-      });
-    } catch {
-      showToast('Could not save sound preferences.', 'error');
+      const res = await saveUserSoundPrefs(userProfile, normalized);
+      if (res.ok && res.data) {
+        setSoundPrefs(res.data);
+        showToast('Sound preferences saved.', 'success');
+      } else {
+        setSoundPrefs(prevConfirmed);
+        showToast(res.error || 'Could not save sound preferences.', 'error');
+      }
+    } finally {
+      setSavingSound(false);
     }
   };
 
@@ -784,9 +904,19 @@ export const SettingsPage: React.FC<{
             min={0.1}
             max={1}
             step={0.05}
+            disabled={savingSound}
             value={soundPrefs.volume}
-            onChange={(e) => void persistSoundPrefs({ ...soundPrefs, volume: Number(e.target.value) })}
-            className="w-full accent-pink-500 cursor-pointer"
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setSoundPrefs((prev) => ({ ...prev, volume: v }));
+            }}
+            onPointerUp={(e) =>
+              void persistSoundPrefs({ ...soundPrefs, volume: Number(e.currentTarget.value) })
+            }
+            onKeyUp={(e) =>
+              void persistSoundPrefs({ ...soundPrefs, volume: Number(e.currentTarget.value) })
+            }
+            className="w-full accent-pink-500 cursor-pointer disabled:opacity-60"
           />
         </label>
 
@@ -904,19 +1034,75 @@ export const EmergencyContactPage: React.FC<{
   const [phone, setPhone] = useState(userProfile.emergencyContact?.phone || '');
   const [relation, setRelation] = useState(userProfile.emergencyContact?.relation || '');
   const [state, setState] = useState<'idle' | 'loading' | 'success'>('idle');
+  const [history, setHistory] = useState<SosAlert[]>([]);
+
+  useEffect(() => {
+    setName(userProfile.emergencyContact?.name || '');
+    setPhone(userProfile.emergencyContact?.phone || '');
+    setRelation(userProfile.emergencyContact?.relation || '');
+  }, [userProfile.uid, userProfile.emergencyContact?.name, userProfile.emergencyContact?.phone, userProfile.emergencyContact?.relation]);
+
+  useEffect(() => {
+    const q = query(collection(db, 'sos_alerts'), where('userId', '==', userProfile.uid), limit(20));
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SosAlert, 'id'>) }));
+        list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+        setHistory(list);
+      },
+      () => setHistory([])
+    );
+  }, [userProfile.uid]);
 
   const handleSave = async () => {
-    if (!name.trim() || !phone.trim()) {
+    const cleanName = name.trim().slice(0, 80);
+    const cleanPhone = normalizePhoneNumber(phone).slice(0, 20);
+    const cleanRelation = relation.trim().slice(0, 40) || 'Family';
+
+    if (!cleanName || !cleanPhone) {
       showToast('Enter both name and phone number.', 'error');
       return;
     }
+    if (!isValidIndianPhone(cleanPhone)) {
+      showToast('Enter a valid 10-digit Indian phone number.', 'error');
+      return;
+    }
+    const activeUser = auth.currentUser;
+    if (!activeUser || activeUser.uid !== userProfile.uid) {
+      showToast('Please sign in again to save your emergency contact.', 'error');
+      return;
+    }
+
     setState('loading');
     try {
-      const nextEc = { name: name.trim(), phone: phone.trim(), relation: relation.trim() || 'Family' };
-      await updateDoc(doc(db, 'users', userProfile.uid), {
-        emergencyContact: nextEc,
-        updatedAt: serverTimestamp(),
-      });
+      const nextEc = { name: cleanName, phone: cleanPhone, relation: cleanRelation };
+      const userRef = doc(db, 'users', userProfile.uid);
+      const snap = await getDoc(userRef);
+      if (snap.exists()) {
+        await updateDoc(userRef, {
+          emergencyContact: nextEc,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(userRef, {
+          uid: userProfile.uid,
+          displayName: (userProfile.displayName || activeUser.displayName || 'VeloPal Member').slice(0, 80),
+          photoURL:
+            userProfile.photoURL && userProfile.photoURL.startsWith('https://') && userProfile.photoURL.length <= 500
+              ? userProfile.photoURL
+              : '',
+          district: (userProfile.district || 'Chennai').slice(0, 60),
+          city: (userProfile.city || '').slice(0, 60),
+          is18Confirmed: true,
+          partnerStatus: 'not_submitted',
+          verifiedName: '',
+          blocked: false,
+          emergencyContact: nextEc,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
       void emitAdminProfileActivity(
         buildProfileSnapshotFromUser(userProfile),
         buildProfileSnapshotFromUser(userProfile, { emergencyContact: nextEc })
@@ -924,41 +1110,207 @@ export const EmergencyContactPage: React.FC<{
       setState('success');
       showToast('Emergency contact saved!', 'success');
       setTimeout(() => setState('idle'), 1500);
-    } catch {
+    } catch (err) {
       setState('idle');
-      showToast('Could not save emergency contact.', 'error');
+      showToast(sanitizeErrorMessage(err), 'error');
     }
   };
 
   return (
-    <GlassPanel className="p-6 flex flex-col gap-4">
-      <p className="text-sm text-slate-700 dark:text-white/80">
-        Shown on the Admin emergency screen whenever you hold the SOS button for 2 seconds.
-      </p>
-      <input
-        type="text"
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        placeholder="Contact name"
-        className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white outline-none"
-      />
-      <input
-        type="tel"
-        value={phone}
-        onChange={(e) => setPhone(e.target.value)}
-        placeholder="Phone number"
-        className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white outline-none"
-      />
-      <input
-        type="text"
-        value={relation}
-        onChange={(e) => setRelation(e.target.value)}
-        placeholder="Relation (e.g. Sister, Friend)"
-        className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white outline-none"
-      />
-      <GlassButton fullWidth asyncState={state} successLabel="Saved!" onClick={handleSave}>
-        Save it
-      </GlassButton>
-    </GlassPanel>
+    <div className="flex flex-col gap-5">
+      <GlassPanel className="p-6 flex flex-col gap-4">
+        <p className="text-sm text-slate-700 dark:text-white/80">
+          Shown privately on the VeloPal Admin emergency desk when you trigger Emergency Help or hold SOS. Never visible to other users.
+        </p>
+        <input
+          type="text"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="Contact name"
+          className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white outline-none"
+        />
+        <input
+          type="tel"
+          value={phone}
+          onChange={(e) => setPhone(e.target.value)}
+          placeholder="Phone number"
+          className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white outline-none"
+        />
+        <input
+          type="text"
+          value={relation}
+          onChange={(e) => setRelation(e.target.value)}
+          placeholder="Relation (e.g. Sister, Friend)"
+          className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white outline-none"
+        />
+        <GlassButton fullWidth asyncState={state} successLabel="Saved!" onClick={handleSave}>
+          Save contact
+        </GlassButton>
+      </GlassPanel>
+
+      <div className="flex flex-col gap-2.5">
+        <h2 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-2 px-1">
+          <Siren size={17} weight="duotone" className="text-rose-500" />
+          Emergency Help History ({history.length})
+        </h2>
+        {history.length === 0 ? (
+          <GlassPanel className="p-4 text-xs text-slate-600 dark:text-white/70">
+            No emergency help requests submitted. You can trigger Emergency Help directly inside any active booking or chat.
+          </GlassPanel>
+        ) : (
+          history.map((h) => (
+            <GlassPanel key={h.id} className="p-4 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-extrabold text-slate-900 dark:text-white">
+                  Alert #{h.id.slice(0, 8)} {h.bookingId ? `· Booking ${h.bookingId.slice(0, 10)}` : ''}
+                </p>
+                <StatusLabel
+                  status={h.status}
+                  tone={h.status === 'resolved' ? 'success' : h.status === 'seen' ? 'info' : 'danger'}
+                />
+              </div>
+              {h.bookingSummary && (
+                <p className="text-[11px] text-slate-600 dark:text-white/70">{h.bookingSummary}</p>
+              )}
+              {h.emergencyNote && (
+                <p className="text-xs text-slate-800 dark:text-white/85">Note: {h.emergencyNote}</p>
+              )}
+              <p className="text-[11px] text-slate-500 dark:text-white/55">
+                {formatActivityDateTime(h.createdAt)} ·{' '}
+                {h.lat != null && h.lng != null ? 'Permitted GPS shared with Admin' : 'Location not shared'}
+              </p>
+              {h.adminResponse && (
+                <div className="rounded-2xl bg-cyan-500/12 border border-cyan-400/40 p-3 text-xs text-cyan-900 dark:text-cyan-100">
+                  <p className="font-extrabold">Admin Response</p>
+                  <p className="mt-0.5">{h.adminResponse}</p>
+                </div>
+              )}
+              {h.resolvedNote && !h.adminResponse && (
+                <div className="rounded-2xl bg-emerald-500/12 border border-emerald-400/35 p-3 text-xs text-emerald-800 dark:text-emerald-200">
+                  Resolution: {h.resolvedNote}
+                </div>
+              )}
+              {h.status !== 'resolved' && (
+                <GlassButton
+                  size="sm"
+                  variant="secondary"
+                  onClick={async () => {
+                    try {
+                      await updateDoc(doc(db, 'sos_alerts', h.id), {
+                        status: 'resolved',
+                        resolvedNote: 'User confirmed safe',
+                        updatedAt: serverTimestamp(),
+                      });
+                      showToast('Marked safe.', 'success');
+                    } catch (err) {
+                      showToast(sanitizeErrorMessage(err), 'error');
+                    }
+                  }}
+                >
+                  <Check size={14} weight="bold" /> I&apos;m safe · Resolve
+                </GlassButton>
+              )}
+            </GlassPanel>
+          ))
+        )}
+      </div>
+    </div>
   );
 };
+
+export const ReceiptsPage: React.FC<{
+  userProfile: UserProfile;
+  mode: UserMode;
+  showToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}> = ({ userProfile, mode, showToast }) => {
+  const [receipts, setReceipts] = useState<ReceiptRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const field = mode === 'partner' ? 'partnerId' : 'customerId';
+    const q = query(collection(db, 'receipts'), where(field, '==', userProfile.uid), limit(50));
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ReceiptRecord, 'id'>) }));
+        list.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+        setReceipts(list);
+        setLoading(false);
+      },
+      () => {
+        setReceipts([]);
+        setLoading(false);
+      }
+    );
+  }, [userProfile.uid, mode]);
+
+  if (loading) {
+    return (
+      <GlassPanel className="p-6 text-center text-xs font-semibold text-slate-700 dark:text-white/75">
+        Loading receipts…
+      </GlassPanel>
+    );
+  }
+
+  if (receipts.length === 0) {
+    return (
+      <EmptyState
+        icon={<Receipt size={30} weight="duotone" />}
+        title="No receipts yet"
+        subtitle="Official PDF receipts are automatically generated once a booking payment is verified."
+      />
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      {receipts.map((r) => (
+        <GlassPanel key={r.id} className="p-4 flex items-center justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
+                {mode === 'partner' ? r.customerName : r.partnerName}
+              </p>
+              <StatusLabel status={r.paymentStatus} tone={r.paymentStatus === 'PAID' ? 'success' : 'warning'} />
+            </div>
+            <p className="text-xs text-slate-600 dark:text-white/75 mt-0.5 tabular-nums truncate">
+              {formatINR(r.amount)} · {r.outingDate} · <span className="font-mono">{r.id}</span>
+            </p>
+          </div>
+          <GlassButton
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              downloadReceiptPdf({
+                receiptId: r.id,
+                bookingId: r.bookingId,
+                customerName: r.customerName,
+                partnerName: r.partnerName,
+                activity: String(r.activity),
+                outingDate: r.outingDate,
+                outingStartTime: r.outingStartTime,
+                durationHours: r.durationHours,
+                meetingPlace: r.meetingPlace,
+                city: r.city,
+                district: r.district,
+                amount: r.amount,
+                platformFee: r.platformFee,
+                partnerEarning: r.partnerEarning,
+                paymentStatus: r.paymentStatus,
+                transactionRef: r.transactionRef,
+                verificationMethod: r.verificationMethod,
+                upiIdUsed: r.upiIdUsed,
+                issuedAtIso: r.issuedAtIso,
+              });
+              showToast(`Downloaded ${r.id}.pdf`, 'success');
+            }}
+          >
+            <DownloadSimple size={15} weight="bold" />
+            PDF
+          </GlassButton>
+        </GlassPanel>
+      ))}
+    </div>
+  );
+};
+

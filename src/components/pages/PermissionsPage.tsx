@@ -320,10 +320,10 @@ export const FirstLoginPermissionsCard: React.FC<{
     <AnimatePresence>
       {visible && (
         <motion.div
-          initial={{ opacity: 0, y: -10, scale: 0.98 }}
+          initial={{ opacity: 0, y: -12, scale: 0.96 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: -8, scale: 0.97 }}
-          transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+          exit={{ opacity: 0, y: -10, scale: 0.96 }}
+          transition={{ type: 'spring', stiffness: 380, damping: 30, mass: 0.85 }}
           className="mb-2"
         >
           <GlassPanel strong className="p-4 flex items-center justify-between gap-3 border border-pink-400/35">
@@ -374,28 +374,36 @@ export const IOSInstallBanner: React.FC = () => {
     }
   });
 
-  if (!isIOSNonStandalone || dismissed) return null;
-
   return (
-    <div className="rounded-2xl bg-cyan-500/15 border border-cyan-400/45 px-4 py-2.5 flex items-center justify-between gap-2 text-xs text-slate-900 dark:text-cyan-100">
-      <span className="leading-snug font-semibold">
-        Share, then Add to Home Screen, then open VeloPal from the Home Screen to get notifications.
-      </span>
-      <button
-        type="button"
-        aria-label="Dismiss iPhone install hint"
-        onClick={() => {
-          setDismissed(true);
-          try {
-            localStorage.setItem('vp_ios_install_dismissed', 'true');
-          } catch {
-            // ignore
-          }
-        }}
-        className="w-8 h-8 rounded-full liquid-glass flex items-center justify-center shrink-0 cursor-pointer"
-      >
-        <X size={14} weight="bold" />
-      </button>
-    </div>
+    <AnimatePresence>
+      {isIOSNonStandalone && !dismissed && (
+        <motion.div
+          initial={{ opacity: 0, y: -12, scale: 0.96 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: -10, scale: 0.96 }}
+          transition={{ type: 'spring', stiffness: 380, damping: 30, mass: 0.85 }}
+          className="rounded-2xl bg-cyan-500/15 border border-cyan-400/45 px-4 py-2.5 flex items-center justify-between gap-2 text-xs text-slate-900 dark:text-cyan-100"
+        >
+          <span className="leading-snug font-semibold">
+            Share, then Add to Home Screen, then open VeloPal from the Home Screen to get notifications.
+          </span>
+          <button
+            type="button"
+            aria-label="Dismiss iPhone install hint"
+            onClick={() => {
+              setDismissed(true);
+              try {
+                localStorage.setItem('vp_ios_install_dismissed', 'true');
+              } catch {
+                // ignore
+              }
+            }}
+            className="w-8 h-8 rounded-full liquid-glass flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            <X size={14} weight="bold" />
+          </button>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 };

@@ -109,12 +109,51 @@ export const EmptyState: React.FC<{
   </GlassPanel>
 );
 
+function useIsDesktopSheet(): boolean {
+  const [desktop, setDesktop] = React.useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 640 : false
+  );
+  useEffect(() => {
+    const mq = window.matchMedia?.('(min-width: 640px)');
+    if (!mq) return;
+    const sync = () => setDesktop(mq.matches);
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, []);
+  return desktop;
+}
+
+function usePrefersReducedEffects(): boolean {
+  const [reduced, setReduced] = React.useState(false);
+  useEffect(() => {
+    const sync = () => {
+      const dom = document.documentElement.classList.contains('reduce-effects');
+      const media = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+      setReduced(dom || media);
+    };
+    sync();
+    const mo = new MutationObserver(sync);
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    mq?.addEventListener?.('change', sync);
+    return () => {
+      mo.disconnect();
+      mq?.removeEventListener?.('change', sync);
+    };
+  }, []);
+  return reduced;
+}
+
 export const BottomSheet: React.FC<{
   open: boolean;
   onClose: () => void;
   title: string;
   children: React.ReactNode;
 }> = ({ open, onClose, title, children }) => {
+  const isDesktop = useIsDesktopSheet();
+  const reduced = usePrefersReducedEffects();
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -124,6 +163,26 @@ export const BottomSheet: React.FC<{
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  const springTransition = reduced
+    ? { duration: 0.14 }
+    : { type: 'spring' as const, stiffness: 380, damping: 32, mass: 0.85 };
+
+  const sheetInitial = reduced
+    ? { opacity: 0 }
+    : isDesktop
+    ? { opacity: 0, scale: 0.94, y: 18 }
+    : { y: '100%', opacity: 0.85 };
+
+  const sheetAnimate = reduced
+    ? { opacity: 1 }
+    : { y: 0, scale: 1, opacity: 1 };
+
+  const sheetExit = reduced
+    ? { opacity: 0 }
+    : isDesktop
+    ? { opacity: 0, scale: 0.95, y: 14 }
+    : { y: '100%', opacity: 0.7 };
+
   return (
     <AnimatePresence>
       {open && (
@@ -132,6 +191,7 @@ export const BottomSheet: React.FC<{
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
+            transition={{ duration: reduced ? 0.12 : 0.22 }}
             onClick={onClose}
             className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm"
           />
@@ -139,20 +199,20 @@ export const BottomSheet: React.FC<{
             role="dialog"
             aria-modal="true"
             aria-label={title}
-            initial={{ y: '100%', opacity: 0.7 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: '100%', opacity: 0.6 }}
-            transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-            drag="y"
-            dragConstraints={{ top: 0, bottom: 180 }}
-            dragElastic={0.18}
+            initial={sheetInitial}
+            animate={sheetAnimate}
+            exit={sheetExit}
+            transition={springTransition}
+            drag={isDesktop || reduced ? false : 'y'}
+            dragConstraints={{ top: 0, bottom: 200 }}
+            dragElastic={0.16}
             onDragEnd={(_e, info) => {
-              if (info.offset.y > 110) onClose();
+              if (info.offset.y > 110 || info.velocity.y > 500) onClose();
             }}
-            className="relative z-10 w-full max-w-xl max-h-[90vh] flex flex-col liquid-glass-strong liquid-rim rounded-t-[34px] sm:rounded-[34px] overflow-hidden"
+            className="relative z-10 w-full max-w-xl max-h-[90vh] flex flex-col liquid-glass-strong liquid-rim rounded-t-[34px] sm:rounded-[34px] overflow-hidden shadow-[0_28px_72px_-16px_rgba(15,23,42,0.55)]"
           >
             <div className="pt-3 pb-2 flex flex-col items-center shrink-0">
-              <div className="w-11 h-1.5 rounded-full bg-slate-400/60 dark:bg-white/30 mb-2" />
+              <div className="w-11 h-1.5 rounded-full bg-slate-400/60 dark:bg-white/30 mb-2 sm:hidden" />
               <div className="w-full px-5 flex items-center justify-between">
                 <h2 className="text-lg font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
                   {title}
@@ -193,9 +253,10 @@ export const ToastBanner: React.FC<{
         key={toast.id}
         role="status"
         aria-live="polite"
-        initial={{ opacity: 0, y: -24, scale: 0.94 }}
+        initial={{ opacity: 0, y: -28, scale: 0.92 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: -24, scale: 0.94 }}
+        exit={{ opacity: 0, y: -22, scale: 0.94 }}
+        transition={{ type: 'spring', stiffness: 420, damping: 30, mass: 0.8 }}
         className="fixed top-[72px] left-1/2 -translate-x-1/2 z-[70] w-[calc(100%-32px)] max-w-md"
       >
         <div className="liquid-glass-strong liquid-rim rounded-full px-4 py-2.5 flex items-center justify-between gap-3 shadow-2xl">

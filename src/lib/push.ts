@@ -37,6 +37,8 @@ export type PushEventKey =
   | 'fun_vibe'
   | 'comeback_reminder'
   | 'sos_alert'
+  | 'support_reply'
+  | 'emergency_response'
   | 'test_push';
 
 /**
@@ -181,6 +183,20 @@ export function buildLocalizedPushCopy(
         body: ta ? 'உடனே நிர்வாக பேனலை திறக்கவும்.' : 'Immediate safety alert triggered. Open Admin Panel now.',
         type: 'sos',
         targetScreen: 'admin_sos_reports',
+      };
+    case 'support_reply':
+      return {
+        title: ta ? 'சப்போர்ட் குழு பதில்' : 'Support update',
+        body: ta ? 'உங்கள் உதவி டிக்கெட்டிற்கு புதிய பதில் வந்துள்ளது.' : 'VeloPal Support replied to your ticket.',
+        type: 'support',
+        targetScreen: 'support',
+      };
+    case 'emergency_response':
+      return {
+        title: ta ? 'அவசர உதவி பதில்' : 'Emergency Desk response',
+        body: ta ? 'உங்கள் பாதுகாப்பு கோரிக்கைக்கு நிர்வாகம் பதிலளித்துள்ளது.' : 'VeloPal Admin responded to your emergency help request.',
+        type: 'sos',
+        targetScreen: 'emergency',
       };
     case 'test_push':
     default:
