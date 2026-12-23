@@ -1,0 +1,6 @@
+{
+  "name": "VeloPal",
+  "description": "Book verified adult companions (18+) for strictly platonic activities across Tamil Nadu. Powered by Velo Agency.",
+  "requestFramePermissions": ["camera", "microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

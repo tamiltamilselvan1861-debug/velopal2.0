@@ -1,0 +1,535 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net — default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Helpers ----------
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        request.auth.token.firebase.sign_in_provider == 'google.com'
+      );
+    }
+
+    // Single verified admin Google account.
+    // Replace ADMIN_EMAIL_HERE with your real Gmail matching VITE_ADMIN_EMAIL.
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email == "ADMIN_EMAIL_HERE"
+        && request.auth.token.email_verified == true
+        && request.auth.token.firebase.sign_in_provider == "google.com";
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isOptString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'is18Confirmed', 'partnerStatus'])
+        && data.uid is string && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() <= 80
+        && data.is18Confirmed is bool
+        && data.partnerStatus in ['not_submitted', 'pending', 'rejected', 'approved']
+        && isOptString(data, 'photoURL', 500)
+        && isOptString(data, 'photoThumb', 25000)
+        && isOptString(data, 'phone', 20)
+        && isOptString(data, 'phoneHash', 80)
+        && isOptString(data, 'dob', 16)
+        && isOptString(data, 'gender', 40)
+        && isOptString(data, 'bio', 300)
+        && isOptString(data, 'preferredLanguage', 4)
+        && isOptString(data, 'district', 60)
+        && isOptString(data, 'city', 60)
+        && isOptString(data, 'verifiedName', 100);
+    }
+
+    function isValidPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'email'])
+        && data.uid is string && data.uid.size() <= 128
+        && data.email is string && data.email.size() <= 160
+        && isOptString(data, 'phone', 20)
+        && isOptString(data, 'address', 300)
+        && isOptString(data, 'pincode', 10)
+        && isOptString(data, 'payoutUpiId', 100)
+        && isOptString(data, 'payoutUpiHolderName', 100);
+    }
+
+    function isValidPartnerListing(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'district', 'city', 'available', 'approved', 'hourlyRate'])
+        && data.uid is string && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() <= 80
+        && data.district is string && data.district.size() <= 60
+        && data.city is string && data.city.size() <= 60
+        && data.available is bool
+        && data.approved is bool
+        && data.hourlyRate is number && data.hourlyRate >= 100 && data.hourlyRate <= 50000
+        && isOptString(data, 'area', 80)
+        && isOptString(data, 'headline', 120)
+        && isOptString(data, 'bio', 600);
+    }
+
+    function isValidPartnerVerification(data) {
+      return data.keys().hasAll(['uid', 'status', 'livenessCode', 'district', 'city', 'pincode'])
+        && data.uid is string && data.uid.size() <= 128
+        && data.status in ['not_submitted', 'pending', 'rejected', 'approved']
+        && data.livenessCode is string && data.livenessCode.matches('^\\d{6}$')
+        && data.district is string && data.district.size() <= 60
+        && data.city is string && data.city.size() <= 60
+        && data.pincode is string && data.pincode.matches('^6\\d{5}$');
+    }
+
+    function isValidBooking(data) {
+      return data.keys().hasAll([
+          'id', 'customerId', 'partnerId', 'activity', 'date', 'startTime',
+          'durationHours', 'meetingPlace', 'hourlyRate', 'amount', 'platformFee', 'partnerEarning', 'status'
+        ])
+        && data.id is string && data.id.size() <= 128
+        && data.customerId is string && data.customerId.size() <= 128
+        && data.partnerId is string && data.partnerId.size() <= 128
+        && data.activity in ['coffee', 'walks', 'movies', 'events', 'language', 'travel']
+        && data.date is string && data.date.size() <= 20
+        && data.startTime is string && data.startTime.size() <= 10
+        && data.durationHours is number && data.durationHours >= 0.5 && data.durationHours <= 12
+        && data.meetingPlace is string && data.meetingPlace.size() >= 3 && data.meetingPlace.size() <= 200
+        && data.hourlyRate is number && data.hourlyRate >= 100
+        && data.amount is number && data.amount > 0
+        && data.platformFee is number && data.platformFee >= 0
+        && data.partnerEarning is number && data.partnerEarning >= 0
+        && data.status in [
+          'requested', 'payment_pending_verification', 'payment_failed',
+          'confirmed', 'partner_declined', 'completed', 'cancelled', 'disputed'
+        ];
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll(['bookingId', 'customerId', 'partnerId', 'amount', 'status'])
+        && data.bookingId is string && data.bookingId.size() <= 128
+        && data.customerId is string && data.customerId.size() <= 128
+        && data.partnerId is string && data.partnerId.size() <= 128
+        && data.amount is number && data.amount > 0
+        && data.status in ['pending_verification', 'approved', 'rejected']
+        && isOptString(data, 'utrNumber', 20)
+        && isOptString(data, 'upiIdUsed', 100);
+    }
+
+    function isValidSos(data) {
+      return data.keys().hasAll(['userId', 'name', 'role', 'status'])
+        && data.userId is string && data.userId.size() <= 128
+        && data.name is string && data.name.size() <= 100
+        && data.role in ['customer', 'partner']
+        && data.status in ['active', 'seen', 'resolved'];
+    }
+
+    // ---------- Users (clients can NEVER write role, isAdmin, verifiedName, blocked, partnerStatus) ----------
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid) && isVerified() && isOwner(uid)
+        && isValidUserProfile(incoming())
+        && incoming().uid == uid
+        && incoming().partnerStatus == 'not_submitted'
+        && !('role' in incoming())
+        && !('isAdmin' in incoming())
+        && (!('verifiedName' in incoming()) || incoming().verifiedName == '')
+        && (!('blocked' in incoming()) || incoming().blocked == false);
+      allow update: if isValidId(uid) && isSignedIn() && isValidUserProfile(incoming()) && (
+        isAdmin() || (
+          isOwner(uid)
+          && incoming().uid == existing().uid
+          && incoming().partnerStatus == existing().partnerStatus
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'photoURL', 'photoThumb', 'phone', 'phoneHash', 'dob',
+            'gender', 'bio', 'languages', 'interests', 'preferredLanguage', 'district', 'city',
+            'approxLat', 'approxLng', 'locationUpdatedAt', 'lastActiveAt',
+            'is18Confirmed', 'termsAcceptedVersion', 'termsAcceptedAt',
+            'emergencyContact', 'notificationPrefs', 'soundPrefs', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isAdmin();
+
+      match /private/{docId} {
+        allow get: if isValidId(uid) && isValidId(docId) && (isOwner(uid) || isAdmin());
+        allow list: if isAdmin();
+        allow create, update: if isValidId(uid) && isValidId(docId) && (isAdmin() || (
+          isVerified() && isOwner(uid) && isValidPrivateInfo(incoming()) && incoming().uid == uid
+          && !('payoutUpiMatch' in incoming())
+          && !('nameMatch' in incoming())
+          && !('verifiedName' in incoming())
+          && !('role' in incoming())
+          && !('isAdmin' in incoming())
+          && !('approved' in incoming())
+        ));
+        allow delete: if isAdmin();
+      }
+
+      // Owner-only FCM Web Push device tokens
+      match /devices/{tokenId} {
+        allow get, list: if isValidId(uid) && (isOwner(uid) || isAdmin());
+        allow create, update: if isValidId(uid) && isValidId(tokenId) && isOwner(uid)
+          && incoming().token is string && incoming().token.size() > 10 && incoming().token.size() <= 512
+          && incoming().platform in ['android', 'ios', 'desktop', 'web'];
+        allow delete: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      }
+    }
+
+    // ---------- Privacy-safe Phone Uniqueness Index (no listing of phone numbers) ----------
+    match /phone_index/{phoneHash} {
+      allow get: if isValidId(phoneHash) && isSignedIn();
+      allow list: if false;
+      allow create: if isValidId(phoneHash) && isVerified()
+        && incoming().uid == request.auth.uid
+        && incoming().keys().hasOnly(['uid', 'updatedAt']);
+      allow update: if isValidId(phoneHash) && isVerified()
+        && existing().uid == request.auth.uid
+        && incoming().uid == request.auth.uid
+        && incoming().keys().hasOnly(['uid', 'updatedAt']);
+      allow delete: if isValidId(phoneHash) && (isAdmin() || existing().uid == request.auth.uid);
+    }
+
+    // ---------- Partner Listings (public approved + available only; approval is strictly isAdmin()) ----------
+    match /partners/{uid} {
+      allow get: if isValidId(uid) && (
+        isOwner(uid) || isAdmin() || (existing().approved == true && existing().available == true)
+      );
+      allow list: if isAdmin() || (resource.data.approved == true && resource.data.available == true);
+      allow create: if isValidId(uid) && isAdmin() && isValidPartnerListing(incoming());
+      allow update: if isValidId(uid) && isSignedIn() && isValidPartnerListing(incoming()) && (
+        isAdmin() || (
+          isOwner(uid)
+          && get(/databases/$(database)/documents/users/$(uid)).data.partnerStatus == 'approved'
+          && incoming().uid == existing().uid
+          && incoming().approved == existing().approved
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'district', 'city', 'area', 'headline', 'bio',
+            'languages', 'interests', 'activities', 'availabilityDays',
+            'available', 'hourlyRate', 'photoUrl', 'thumbDataUrl', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /partner_photos/{uid} {
+      allow get: if isValidId(uid) && (isSignedIn() || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(uid) && (isAdmin() || (isVerified() && isOwner(uid)));
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Partner Verifications (strictly owner & admin; approval/verifiedName strictly isAdmin()) ----------
+    match /partner_verifications/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid) && isVerified() && isOwner(uid)
+        && isValidPartnerVerification(incoming())
+        && incoming().uid == uid
+        && incoming().status == 'pending'
+        && !('verifiedName' in incoming())
+        && !('checklist' in incoming())
+        && !('reviewedAt' in incoming())
+        && !('rejectionReason' in incoming());
+      allow update: if isValidId(uid) && isSignedIn() && isValidPartnerVerification(incoming()) && (
+        isAdmin() || (
+          isOwner(uid)
+          && existing().status in ['not_submitted', 'rejected']
+          && incoming().status == 'pending'
+          && incoming().uid == uid
+          && !('verifiedName' in incoming().diff(existing()).affectedKeys())
+          && !('checklist' in incoming().diff(existing()).affectedKeys())
+          && !('reviewedAt' in incoming().diff(existing()).affectedKeys())
+          && !('rejectionReason' in incoming().diff(existing()).affectedKeys())
+        )
+      );
+      allow delete: if isAdmin();
+
+      match /video_chunks/{chunkId} {
+        allow get, list: if isValidId(uid) && (isOwner(uid) || isAdmin());
+        allow create, update: if isValidId(uid) && isValidId(chunkId) && isVerified() && isOwner(uid);
+        allow delete: if isAdmin();
+      }
+    }
+
+    // ---------- Bookings (immutable snapshot pricing; confirmation strictly isAdmin()) ----------
+    match /bookings/{bookingId} {
+      allow get: if isValidId(bookingId) && isSignedIn() && (
+        isAdmin() || existing().customerId == request.auth.uid || existing().partnerId == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() || resource.data.customerId == request.auth.uid || resource.data.partnerId == request.auth.uid
+      );
+      allow create: if isValidId(bookingId) && isVerified()
+        && isValidBooking(incoming())
+        && incoming().id == bookingId
+        && incoming().customerId == request.auth.uid
+        && incoming().status == 'requested'
+        && exists(/databases/$(database)/documents/partners/$(incoming().partnerId))
+        && get(/databases/$(database)/documents/partners/$(incoming().partnerId)).data.approved == true
+        && incoming().hourlyRate == get(/databases/$(database)/documents/partners/$(incoming().partnerId)).data.hourlyRate
+        && incoming().amount == math.round(incoming().hourlyRate * incoming().durationHours);
+      allow update: if isValidId(bookingId) && isSignedIn() && isValidBooking(incoming()) && (
+        isAdmin() || (
+          // Customer submits payment proof -> moves only to payment_pending_verification
+          existing().customerId == request.auth.uid
+          && existing().status in ['requested', 'payment_failed']
+          && incoming().status == 'payment_pending_verification'
+          && incoming().amount == existing().amount
+          && incoming().hourlyRate == existing().hourlyRate
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentAttempts', 'updatedAt'])
+        ) || (
+          // Customer marks arrival / reviewed
+          existing().customerId == request.auth.uid
+          && incoming().amount == existing().amount
+          && incoming().hourlyRate == existing().hourlyRate
+          && incoming().status == existing().status
+          && incoming().diff(existing()).affectedKeys().hasOnly(['arrivedCustomer', 'customerReviewed', 'updatedAt'])
+        ) || (
+          // Partner accepts/declines or marks arrival/reviewed (cannot confirm booking)
+          existing().partnerId == request.auth.uid
+          && incoming().amount == existing().amount
+          && incoming().hourlyRate == existing().hourlyRate
+          && incoming().status in [existing().status, 'partner_declined']
+          && incoming().diff(existing()).affectedKeys().hasOnly(['partnerDecision', 'status', 'arrivedPartner', 'partnerReviewed', 'updatedAt'])
+        )
+      );
+      allow delete: if isAdmin();
+
+      match /messages/{messageId} {
+        allow get, list: if isValidId(bookingId) && isSignedIn() && (
+          isAdmin()
+          || get(/databases/$(database)/documents/bookings/$(bookingId)).data.customerId == request.auth.uid
+          || get(/databases/$(database)/documents/bookings/$(bookingId)).data.partnerId == request.auth.uid
+        );
+        allow create: if isValidId(bookingId) && isValidId(messageId) && isVerified()
+          && incoming().bookingId == bookingId
+          && incoming().senderId == request.auth.uid
+          && incoming().text is string && incoming().text.size() > 0 && incoming().text.size() <= 1000
+          && get(/databases/$(database)/documents/bookings/$(bookingId)).data.status in ['confirmed', 'completed']
+          && (
+            get(/databases/$(database)/documents/bookings/$(bookingId)).data.customerId == request.auth.uid
+            || get(/databases/$(database)/documents/bookings/$(bookingId)).data.partnerId == request.auth.uid
+          );
+      }
+    }
+
+    // ---------- Payments (only isAdmin() can read all or approve/reject) ----------
+    match /payments/{bookingId} {
+      allow get: if isValidId(bookingId) && isSignedIn() && (
+        isAdmin() || existing().customerId == request.auth.uid || existing().partnerId == request.auth.uid
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create: if isValidId(bookingId) && isSignedIn() && isValidPayment(incoming()) && (
+        isAdmin() || (
+          isVerified()
+          && incoming().customerId == request.auth.uid
+          && incoming().bookingId == bookingId
+          && incoming().status == 'pending_verification'
+          && !('reviewedAt' in incoming())
+          && get(/databases/$(database)/documents/bookings/$(bookingId)).data.customerId == request.auth.uid
+          && incoming().amount == get(/databases/$(database)/documents/bookings/$(bookingId)).data.amount
+        )
+      );
+      allow update: if isValidId(bookingId) && isSignedIn() && isValidPayment(incoming()) && (
+        isAdmin() || (
+          isVerified()
+          && existing().customerId == request.auth.uid
+          && existing().status in ['pending_verification', 'rejected']
+          && incoming().customerId == existing().customerId
+          && incoming().bookingId == bookingId
+          && incoming().status == 'pending_verification'
+          && incoming().amount == existing().amount
+          && !('reviewedAt' in incoming().diff(existing()).affectedKeys())
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Wallets (strictly admin write only; commission & credits protected) ----------
+    match /wallets/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isValidId(uid) && isAdmin();
+    }
+
+    // ---------- Payout Requests (nameMatch & verifiedName strictly isAdmin()) ----------
+    match /payout_requests/{payoutId} {
+      allow get: if isValidId(payoutId) && isSignedIn() && (isAdmin() || existing().partnerId == request.auth.uid);
+      allow list: if isAdmin() || (isSignedIn() && resource.data.partnerId == request.auth.uid);
+      allow create: if isValidId(payoutId) && isVerified()
+        && incoming().partnerId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().amount is number && incoming().amount > 0
+        && !('nameMatch' in incoming())
+        && !('verifiedName' in incoming())
+        && !('utrNumber' in incoming())
+        && !('reviewedAt' in incoming());
+      allow update, delete: if isValidId(payoutId) && isAdmin();
+    }
+
+    // ---------- Refunds ----------
+    match /refunds/{refundId} {
+      allow get: if isValidId(refundId) && isSignedIn() && (
+        isAdmin() || existing().customerId == request.auth.uid || existing().partnerId == request.auth.uid
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create: if isValidId(refundId) && isVerified()
+        && incoming().status == 'requested'
+        && (incoming().customerId == request.auth.uid || incoming().partnerId == request.auth.uid);
+      allow update, delete: if isValidId(refundId) && isAdmin();
+    }
+
+    // ---------- SOS Alerts (never rate-limited; full read/list/resolve strictly isAdmin()) ----------
+    match /sos_alerts/{alertId} {
+      allow get: if isValidId(alertId) && isSignedIn() && (isAdmin() || existing().userId == request.auth.uid);
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(alertId) && isSignedIn()
+        && isValidSos(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'active';
+      allow update: if isValidId(alertId) && isSignedIn() && isValidSos(incoming()) && (
+        isAdmin() || (
+          existing().userId == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['lat', 'lng', 'trail', 'locationDenied', 'lastLocationAt', 'status', 'updatedAt'])
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Live Trips (opt-in active meet window) ----------
+    match /live_trips/{bookingId} {
+      allow get: if isValidId(bookingId) && (
+        isAdmin()
+        || (isSignedIn() && (existing().customerId == request.auth.uid || existing().partnerId == request.auth.uid))
+        || existing().active == true
+      );
+      allow list: if isAdmin();
+      allow create, update: if isValidId(bookingId) && isSignedIn() && (
+        isAdmin()
+        || incoming().customerId == request.auth.uid
+        || incoming().partnerId == request.auth.uid
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Notifications ----------
+    match /notifications/{notifId} {
+      allow get: if isValidId(notifId) && isSignedIn() && (isAdmin() || existing().userId == request.auth.uid);
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(notifId) && isSignedIn()
+        && incoming().userId is string && incoming().userId.size() <= 128
+        && incoming().title is string && incoming().title.size() > 0 && incoming().title.size() <= 120
+        && incoming().body is string && incoming().body.size() > 0 && incoming().body.size() <= 300
+        && incoming().type in ['booking', 'payment', 'partner', 'sos', 'refund', 'chat', 'system']
+        && (
+          isAdmin()
+          || incoming().userId == request.auth.uid
+          || (incoming().targetId is string && incoming().targetId.size() > 0
+              && exists(/databases/$(database)/documents/bookings/$(incoming().targetId))
+              && (
+                get(/databases/$(database)/documents/bookings/$(incoming().targetId)).data.customerId == request.auth.uid
+                || get(/databases/$(database)/documents/bookings/$(incoming().targetId)).data.partnerId == request.auth.uid
+              ))
+        );
+      allow update: if isValidId(notifId) && isSignedIn() && (
+        isAdmin() || (
+          existing().userId == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read'])
+        )
+      );
+      allow delete: if isValidId(notifId) && isSignedIn() && (isAdmin() || existing().userId == request.auth.uid);
+    }
+
+    // ---------- Reviews ----------
+    match /reviews/{reviewId} {
+      allow get: if isValidId(reviewId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(reviewId) && isVerified()
+        && incoming().fromUid == request.auth.uid
+        && incoming().rating is number && incoming().rating >= 1 && incoming().rating <= 5
+        && incoming().comment is string && incoming().comment.size() <= 500;
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- Safety Reports ----------
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && isSignedIn() && (isAdmin() || existing().reporterId == request.auth.uid);
+      allow list: if isAdmin();
+      allow create: if isValidId(reportId) && isVerified()
+        && incoming().reporterId == request.auth.uid
+        && incoming().status == 'open'
+        && incoming().reason is string && incoming().reason.size() <= 800;
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- Platform Settings (UPI ID, commission & rate limits strictly isAdmin()) ----------
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && (settingId == 'platform' ? isSignedIn() : isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // ---------- Notify Me Waitlist ----------
+    match /notify_requests/{requestId} {
+      allow create: if isValidId(requestId) && isSignedIn() && incoming().userId == request.auth.uid;
+      allow get, list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- Anonymous Error Logs (read/list/delete strictly isAdmin()) ----------
+    match /error_logs/{logId} {
+      allow create: if isValidId(logId) && isSignedIn()
+        && incoming().message is string && incoming().message.size() <= 300
+        && incoming().source is string && incoming().source.size() <= 80;
+      allow get, list, delete: if isAdmin();
+    }
+
+    // ---------- Admin Profile Activity Notifications (read/list/update/delete strictly isAdmin()) ----------
+    // Non-admins can NEVER read, list, modify, or delete any profile activity event (contains emergency contacts & permitted location).
+    // Owners may only create a single validated unread event for their own uid with a deterministic dedupKey.
+    match /admin_profile_activity/{eventId} {
+      allow get, list, update, delete: if isValidId(eventId) && isAdmin();
+      allow create: if isValidId(eventId) && isSignedIn()
+        && incoming().userId == request.auth.uid
+        && incoming().read == false
+        && incoming().source == 'client'
+        && incoming().eventType in [
+          'profile_created', 'profile_completed', 'profile_updated',
+          'photo_changed', 'languages_updated', 'interests_updated', 'emergency_updated'
+        ]
+        && incoming().displayName is string && incoming().displayName.size() <= 80
+        && incoming().title is string && incoming().title.size() > 0 && incoming().title.size() <= 120
+        && incoming().summary is string && incoming().summary.size() > 0 && incoming().summary.size() <= 240
+        && incoming().completionPercent is number && incoming().completionPercent >= 0 && incoming().completionPercent <= 100
+        && incoming().locationPermitted is bool
+        && incoming().dedupKey == eventId
+        && isOptString(incoming(), 'photoURL', 500)
+        && isOptString(incoming(), 'photoThumb', 25000)
+        && isOptString(incoming(), 'district', 60)
+        && isOptString(incoming(), 'city', 60);
+    }
+  }
+}
