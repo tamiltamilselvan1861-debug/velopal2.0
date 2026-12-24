@@ -1,6 +1,6 @@
 import QRCode from 'qrcode';
 import { isMissingOrPlaceholder } from '../constants/env';
-import type { ReceiverVpaStatus } from '../types';
+import type { PaymentProviderId, ReceiverVpaStatus } from '../types';
 import {
   buildUpiDeepLink,
   formatUpiTransactionRef,
@@ -134,6 +134,7 @@ export function buildValidatedUpiLink(params: {
   note: string;
   reference?: string;
   merchantCode?: string;
+  paymentProvider?: PaymentProviderId;
   receiverVpaStatus?: ReceiverVpaStatus;
   vpaLastError?: string;
 }): UpiLinkResult {
@@ -141,13 +142,14 @@ export function buildValidatedUpiLink(params: {
   if (isMissingOrPlaceholder(cleanId)) {
     return {
       ok: false,
-      error: 'Receiver UPI ID is not configured yet. Ask Admin to set a verified merchant VPA in Settings.',
+      error: 'Receiver UPI ID is not configured yet. Ask Admin to configure a valid UPI ID in Settings.',
     };
   }
   const check = validateReceiverVpaDetailed(cleanId, {
     receiverVpaStatus: params.receiverVpaStatus,
     vpaLastError: params.vpaLastError,
     merchantCode: params.merchantCode,
+    paymentProvider: params.paymentProvider,
   });
   if (!check.ok) {
     return {
@@ -158,7 +160,7 @@ export function buildValidatedUpiLink(params: {
   if (params.reference && check.normalized.toLowerCase() === params.reference.trim().toLowerCase()) {
     return {
       ok: false,
-      error: 'A booking reference ID cannot be used as the merchant UPI ID.',
+      error: 'A booking reference ID cannot be used as the receiver UPI ID.',
     };
   }
   if (!Number.isFinite(params.amount) || params.amount <= 0) {
@@ -218,6 +220,7 @@ export async function generateUpiQrDataUrl(params: {
   note: string;
   reference?: string;
   merchantCode?: string;
+  paymentProvider?: PaymentProviderId;
   receiverVpaStatus?: ReceiverVpaStatus;
   vpaLastError?: string;
 }): Promise<UpiLinkResult> {
@@ -257,7 +260,8 @@ export interface VpaServerVerifyResult {
 export async function validateReceiverVpaViaApi(
   vpa: string,
   merchantCode?: string,
-  authToken?: string
+  authToken?: string,
+  paymentProvider: PaymentProviderId = 'manual_upi'
 ): Promise<VpaServerVerifyResult> {
   try {
     const res = await fetch('/api/payments/validate-vpa', {
@@ -266,7 +270,7 @@ export async function validateReceiverVpaViaApi(
         'Content-Type': 'application/json',
         ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
       },
-      body: JSON.stringify({ vpa, merchantCode }),
+      body: JSON.stringify({ vpa, merchantCode, paymentProvider }),
     });
     const data = (await res.json()) as Partial<VpaServerVerifyResult>;
     return {
@@ -277,7 +281,7 @@ export async function validateReceiverVpaViaApi(
       message: String(data.message || 'Checked receiver VPA.'),
     };
   } catch {
-    const local = validateReceiverVpaDetailed(vpa, { merchantCode });
+    const local = validateReceiverVpaDetailed(vpa, { merchantCode, paymentProvider });
     return {
       ok: local.ok,
       vpa: local.normalized || vpa,

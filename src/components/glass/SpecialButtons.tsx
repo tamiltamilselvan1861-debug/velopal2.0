@@ -89,6 +89,7 @@ export const HoldToConfirm: React.FC<{
   onShortTap?: () => void;
   disabled?: boolean;
   variant?: 'pill' | 'circle';
+  enlarged?: boolean;
   plainAltLabel?: string;
   className?: string;
 }> = ({
@@ -98,6 +99,7 @@ export const HoldToConfirm: React.FC<{
   onShortTap,
   disabled = false,
   variant = 'pill',
+  enlarged = false,
   plainAltLabel,
   className = '',
 }) => {
@@ -105,25 +107,30 @@ export const HoldToConfirm: React.FC<{
   const [holding, setHolding] = useState(false);
   const rafRef = useRef<number | null>(null);
   const startRef = useRef<number>(0);
+  const pointerOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const movedDuringTouchRef = useRef<boolean>(false);
   const triggeredRef = useRef<boolean>(false);
 
   const stopHold = useCallback(
-    (completed = false) => {
+    (completed = false, silent = false) => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       setHolding(false);
-      if (!completed && !triggeredRef.current && startRef.current > 0) {
+      if (!completed && !silent && !movedDuringTouchRef.current && !triggeredRef.current && startRef.current > 0) {
         onShortTap?.();
       }
       startRef.current = 0;
+      pointerOriginRef.current = null;
       if (!completed) setProgress(0);
     },
     [onShortTap]
   );
 
-  const startHold = () => {
+  const startHold = (e?: React.PointerEvent<HTMLButtonElement>) => {
     if (disabled) return;
     triggerHaptic(10);
     triggeredRef.current = false;
+    movedDuringTouchRef.current = false;
+    pointerOriginRef.current = e ? { x: e.clientX, y: e.clientY } : null;
     setHolding(true);
     startRef.current = performance.now();
 
@@ -144,6 +151,16 @@ export const HoldToConfirm: React.FC<{
     rafRef.current = requestAnimationFrame(tick);
   };
 
+  const handlePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!holding || !pointerOriginRef.current) return;
+    const dx = e.clientX - pointerOriginRef.current.x;
+    const dy = e.clientY - pointerOriginRef.current.y;
+    if (Math.hypot(dx, dy) > 6) {
+      movedDuringTouchRef.current = true;
+      stopHold(false, true);
+    }
+  };
+
   useEffect(() => {
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
@@ -151,7 +168,9 @@ export const HoldToConfirm: React.FC<{
   }, []);
 
   if (variant === 'circle') {
-    const r = 24;
+    const svgBox = enlarged ? 64 : 56;
+    const center = svgBox / 2;
+    const r = enlarged ? 27 : 24;
     const c = 2 * Math.PI * r;
     const dashOffset = c - (progress / 100) * c;
     return (
@@ -160,10 +179,11 @@ export const HoldToConfirm: React.FC<{
           type="button"
           disabled={disabled}
           aria-label={label}
-          onPointerDown={startHold}
+          onPointerDown={(e) => startHold(e)}
+          onPointerMove={handlePointerMove}
           onPointerUp={() => stopHold(false)}
-          onPointerLeave={() => holding && stopHold(false)}
-          onPointerCancel={() => holding && stopHold(false)}
+          onPointerLeave={() => holding && stopHold(false, true)}
+          onPointerCancel={() => holding && stopHold(false, true)}
           onKeyDown={(e) => {
             if (e.key === ' ' || e.key === 'Enter') {
               e.preventDefault();
@@ -171,14 +191,16 @@ export const HoldToConfirm: React.FC<{
             }
           }}
           onKeyUp={() => holding && stopHold(false)}
-          className="relative w-14 h-14 min-w-[44px] min-h-[44px] rounded-full bg-gradient-to-br from-red-500 to-rose-700 text-white border border-red-200/70 shadow-[0_12px_32px_-6px_rgba(239,68,68,0.8)] flex items-center justify-center glass-focus cursor-pointer select-none touch-none"
+          className={`relative rounded-full bg-gradient-to-br from-red-500 to-rose-700 text-white border border-red-200/70 shadow-[0_12px_32px_-6px_rgba(239,68,68,0.85)] flex items-center justify-center glass-focus cursor-pointer select-none touch-none transition-all ${
+            enlarged ? 'w-16 h-16 min-w-[64px] min-h-[64px]' : 'w-14 h-14 min-w-[44px] min-h-[44px]'
+          }`}
         >
           <span className="danger-pulse absolute inset-0 rounded-full bg-red-500/45 blur-md -z-10" />
-          <svg className="absolute inset-0 w-full h-full -rotate-90 pointer-events-none" viewBox="0 0 56 56">
-            <circle cx="28" cy="28" r={r} fill="none" stroke="rgba(255,255,255,0.25)" strokeWidth="4" />
+          <svg className="absolute inset-0 w-full h-full -rotate-90 pointer-events-none" viewBox={`0 0 ${svgBox} ${svgBox}`}>
+            <circle cx={center} cy={center} r={r} fill="none" stroke="rgba(255,255,255,0.25)" strokeWidth="4" />
             <circle
-              cx="28"
-              cy="28"
+              cx={center}
+              cy={center}
               r={r}
               fill="none"
               stroke="#ffffff"
@@ -192,8 +214,10 @@ export const HoldToConfirm: React.FC<{
             <span className="text-[11px] font-extrabold tabular-nums">{Math.round(progress)}%</span>
           ) : (
             <div className="flex flex-col items-center leading-none">
-              <Siren size={18} weight="duotone" />
-              <span className="text-[9px] font-extrabold tracking-wide mt-0.5">SOS</span>
+              <Siren size={enlarged ? 20 : 18} weight="duotone" />
+              <span className={`${enlarged ? 'text-[11px] tracking-wider' : 'text-[9px] tracking-wide'} font-extrabold mt-0.5`}>
+                SOS
+              </span>
             </div>
           )}
         </button>

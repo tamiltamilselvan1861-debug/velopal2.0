@@ -38,6 +38,7 @@ export type PaymentDisplayCode =
   | 'PAYMENT_REFUND_PROCESSING'
   | 'PAYMENT_REFUNDED';
 export type PaymentVerificationMethod = 'admin_manual_utr';
+export type PaymentProviderId = 'manual_upi' | 'merchant_upi_gateway';
 export type ReceiverVpaStatus =
   | 'unconfigured'
   | 'format_valid_unverified'
@@ -275,6 +276,8 @@ export interface Booking {
   reminder30Sent?: boolean;
   noShowPenaltyApplied?: boolean;
   refundProcessed?: boolean;
+  customerArchived?: boolean;
+  customerArchivedAt?: number;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -299,6 +302,8 @@ export interface PaymentRecord {
   walletCredited?: boolean;
   refunded?: boolean;
   rejectionReason?: string;
+  verificationNote?: string;
+  verifiedByAdminAt?: number;
   submittedAt?: Timestamp | null;
   paidAt?: Timestamp | null;
   reviewedAt?: Timestamp | null;
@@ -589,6 +594,8 @@ export interface SosAlert {
   phone?: string;
   photoURL?: string;
   verified?: boolean;
+  city?: string;
+  district?: string;
   bookingId?: string;
   bookingSummary?: string;
   emergencyNote?: string;
@@ -603,6 +610,11 @@ export interface SosAlert {
   locationDenied?: boolean;
   lastLocationAt?: number;
   status: SosStatus;
+  createdAtMs?: number;
+  acknowledgedAt?: number;
+  pushAttemptCount?: number;
+  lastPushAtMs?: number;
+  escalationEmailSentAt?: number;
   adminResponse?: string;
   adminRespondedAt?: number;
   resolvedNote?: string;
@@ -640,6 +652,7 @@ export interface AppSettings {
   upiId: string;
   payeeName?: string;
   merchantCode?: string;
+  paymentProvider?: PaymentProviderId;
   receiverVpaStatus?: ReceiverVpaStatus;
   vpaVerifiedAt?: string;
   vpaLastError?: string;
@@ -663,10 +676,56 @@ export interface ErrorLog {
   createdAt?: Timestamp | null;
 }
 
+export type PostCategory = 'looking_for_pal' | 'free_weekend' | 'general';
+export type PostFilterId = 'all' | 'my_city' | 'looking_for_pal' | 'free_weekend' | 'my_posts';
+
+export interface CommunityPost {
+  id: string;
+  authorId: string;
+  authorName: string;
+  authorPhoto?: string;
+  authorVerified?: boolean;
+  district: string;
+  city: string;
+  category: PostCategory;
+  title: string;
+  body: string;
+  commentCount: number;
+  reportCount?: number;
+  removedByAdmin?: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface PostComment {
+  id: string;
+  postId: string;
+  authorId: string;
+  authorName: string;
+  authorPhoto?: string;
+  authorVerified?: boolean;
+  text: string;
+  createdAtMs: number;
+}
+
+export interface PostReportItem {
+  id: string;
+  postId: string;
+  postTitle: string;
+  postAuthorId: string;
+  postAuthorName: string;
+  reporterId: string;
+  reporterName: string;
+  reason: string;
+  status: 'open' | 'resolved' | 'dismissed';
+  createdAtMs: number;
+}
+
 export type AppTab = 'home' | 'search' | 'bookings' | 'chat' | 'profile';
 
 export type SubPage =
   | null
+  | 'posts'
   | 'notifications'
   | 'receipts'
   | 'terms'
@@ -681,7 +740,6 @@ export type SubPage =
   | 'partner_wallet'
   | 'live_tracking'
   | 'support'
-  | 'upi_auto_verify'
   | 'admin_dashboard'
   | 'admin_analytics'
   | 'admin_verifications'
@@ -690,6 +748,7 @@ export type SubPage =
   | 'admin_payouts'
   | 'admin_refunds'
   | 'admin_reviews'
+  | 'admin_posts'
   | 'admin_support'
   | 'admin_qr_history'
   | 'admin_no_shows'

@@ -79,28 +79,30 @@ export const GlassButton: React.FC<GlassButtonProps> = ({
 
   let variantClasses = '';
   if (variant === 'primary') {
-    const heightClass = size === 'sm' ? 'h-11 px-5 text-sm' : size === 'lg' ? 'h-[56px] px-7 text-base' : 'h-[52px] px-6 text-[15px]';
+    const heightClass = size === 'sm' ? 'min-h-[44px] py-1.5 px-4 text-sm' : size === 'lg' ? 'min-h-[56px] py-2 px-6 text-base' : 'min-h-[52px] py-2 px-5 text-[15px]';
     variantClasses = `${heightClass} rounded-full font-bold tracking-tight ${primaryGradient}`;
   } else if (variant === 'secondary') {
-    const heightClass = size === 'sm' ? 'h-11 px-4 text-xs' : 'h-[48px] px-5 text-sm';
+    const heightClass = size === 'sm' ? 'min-h-[44px] py-1.5 px-4 text-xs' : 'min-h-[48px] py-2 px-5 text-sm';
     variantClasses = `${heightClass} rounded-full font-semibold liquid-glass liquid-rim text-slate-900 dark:text-white hover:bg-white/25 dark:hover:bg-white/15`;
   } else if (variant === 'icon') {
     variantClasses =
       'w-11 h-11 min-w-[44px] min-h-[44px] rounded-full liquid-glass liquid-rim text-slate-900 dark:text-white flex items-center justify-center hover:bg-white/30 dark:hover:bg-white/16';
   } else if (variant === 'chip') {
     variantClasses = selected
-      ? 'h-11 px-4 rounded-full text-xs font-bold text-white bg-gradient-to-r from-pink-500 via-fuchsia-500 to-violet-600 border border-white/60 shadow-[0_10px_24px_-8px_rgba(217,70,239,0.6)] -rotate-[1.5deg]'
-      : 'h-11 px-4 rounded-full text-xs font-semibold liquid-glass liquid-rim text-slate-800 dark:text-white/90 hover:bg-white/25 dark:hover:bg-white/14';
+      ? 'min-h-[44px] py-1.5 px-4 rounded-full text-xs font-bold text-white bg-gradient-to-r from-pink-500 via-fuchsia-500 to-violet-600 border border-white/60 shadow-[0_10px_24px_-8px_rgba(217,70,239,0.6)] -rotate-[1.5deg]'
+      : 'min-h-[44px] py-1.5 px-4 rounded-full text-xs font-semibold liquid-glass liquid-rim text-slate-800 dark:text-white/90 hover:bg-white/25 dark:hover:bg-white/14';
   } else if (variant === 'success') {
-    const heightClass = size === 'sm' ? 'h-11 px-5 text-xs' : 'h-[50px] px-6 text-sm';
+    const heightClass = size === 'sm' ? 'min-h-[44px] py-1.5 px-4 text-xs' : 'min-h-[50px] py-2 px-5 text-sm';
     variantClasses = `${heightClass} rounded-full font-extrabold text-slate-950 bg-gradient-to-r from-emerald-300 via-emerald-400 to-teal-400 border border-emerald-100/80 shadow-[0_12px_30px_-8px_rgba(16,185,129,0.65),inset_0_1px_0_rgba(255,255,255,0.88)]`;
   } else if (variant === 'danger') {
-    const heightClass = size === 'sm' ? 'h-11 px-4 text-xs' : 'h-[52px] px-6 text-sm';
+    const heightClass = size === 'sm' ? 'min-h-[44px] py-1.5 px-4 text-xs' : 'min-h-[52px] py-2 px-5 text-sm';
     variantClasses = `${heightClass} rounded-full font-bold text-white bg-gradient-to-r from-red-500 via-rose-600 to-red-700 border border-red-200/60 shadow-[0_12px_32px_-8px_rgba(239,68,68,0.65),inset_0_1px_0_rgba(255,255,255,0.6)]`;
   } else if (variant === 'fab') {
     variantClasses =
       'w-14 h-14 min-w-[56px] min-h-[56px] rounded-full liquid-glass-strong liquid-rim text-slate-900 dark:text-white shadow-[0_18px_40px_-10px_rgba(0,0,0,0.45)] fab-float flex items-center justify-center';
   }
+
+  const isCircular = variant === 'icon' || variant === 'fab';
 
   const disabledClasses = isDisabled
     ? 'opacity-55 cursor-not-allowed grayscale-[20%]'
@@ -112,7 +114,7 @@ export const GlassButton: React.FC<GlassButtonProps> = ({
       Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches));
 
   return (
-    <div className={`relative inline-flex flex-col items-center ${fullWidth ? 'w-full' : ''}`}>
+    <div className={`relative inline-flex flex-col items-center max-w-full ${fullWidth ? 'w-full' : ''}`}>
       {/* Optional pulsing halo on danger variant */}
       {variant === 'danger' && !isDisabled && !isReduced && (
         <span
@@ -137,7 +139,9 @@ export const GlassButton: React.FC<GlassButtonProps> = ({
             : { x: 0, scale: 1 }
         }
         transition={isReduced ? { duration: 0.12 } : { type: 'spring', stiffness: 460, damping: 22 }}
-        className={`relative overflow-hidden inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 select-none glass-focus transition-colors ${variantClasses} ${disabledClasses} ${
+        className={`relative overflow-hidden inline-flex items-center justify-center gap-2 ${
+          isCircular ? 'whitespace-nowrap shrink-0' : 'whitespace-normal text-center leading-snug max-w-full'
+        } select-none glass-focus transition-colors ${variantClasses} ${disabledClasses} ${
           fullWidth ? 'w-full' : ''
         } ${className}`}
         {...rest}
@@ -164,7 +168,11 @@ export const GlassButton: React.FC<GlassButtonProps> = ({
         ))}
 
         {/* Content / Async morph states */}
-        <span className="relative z-10 inline-flex items-center justify-center gap-2">
+        <span
+          className={`relative z-10 inline-flex items-center justify-center gap-2 ${
+            isCircular ? '' : 'flex-wrap min-w-0 max-w-full'
+          }`}
+        >
           {asyncState === 'loading' && (
             <>
               <SpinnerGap size={18} weight="bold" className="animate-spin" />

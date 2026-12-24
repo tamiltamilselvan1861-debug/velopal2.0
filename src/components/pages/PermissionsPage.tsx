@@ -210,7 +210,7 @@ export const PermissionsPage: React.FC<{
         <GlassPanel className="p-4 border border-cyan-400/45 bg-cyan-500/10 flex items-start gap-3">
           <DeviceMobile size={22} weight="duotone" className="text-cyan-600 dark:text-cyan-300 shrink-0 mt-0.5" />
           <p className="text-xs font-semibold text-slate-800 dark:text-white/90 leading-relaxed">
-            On iPhone Safari, tap <strong>Share</strong>, then <strong>Add to Home Screen</strong>, then open VeloPal from the Home Screen to get notifications.
+            On iPhone Safari, tap <strong>Share</strong>, then <strong>Add to Home Screen</strong>, then open VeloPal from the Home Screen to get notifications. iOS only plays a normal notification sound for closed-app alerts.
           </p>
         </GlassPanel>
       )}
@@ -385,7 +385,7 @@ export const IOSInstallBanner: React.FC = () => {
           className="rounded-2xl bg-cyan-500/15 border border-cyan-400/45 px-4 py-2.5 flex items-center justify-between gap-2 text-xs text-slate-900 dark:text-cyan-100"
         >
           <span className="leading-snug font-semibold">
-            Share, then Add to Home Screen, then open VeloPal from the Home Screen to get notifications.
+            Share, then Add to Home Screen, then open VeloPal from the Home Screen for notifications (iOS only plays a normal notification sound).
           </span>
           <button
             type="button"

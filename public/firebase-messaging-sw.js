@@ -22,13 +22,14 @@ self.addEventListener('push', (event) => {
   const type = String(data.type || 'system');
   const isSos = type === 'sos';
   const isCall = type === 'call';
+  const alertId = String(data.alertId || data.targetId || '');
   const callId = String(data.callId || data.targetId || '');
   const callType = String(data.callType || 'audio');
 
   const title =
     notif.title ||
     data.title ||
-    (isSos ? 'EMERGENCY SOS' : isCall ? `Incoming ${callType === 'video' ? 'Video' : 'Voice'} Call` : 'VeloPal');
+    (isSos ? 'SOS EMERGENCY' : isCall ? `Incoming ${callType === 'video' ? 'Video' : 'Voice'} Call` : 'VeloPal');
   const body = notif.body || data.body || 'Tap to view in VeloPal.';
   const tag =
     isCall && callId
@@ -36,7 +37,7 @@ self.addEventListener('push', (event) => {
       : type === 'chat' && data.targetId
       ? `vp-chat-${data.targetId}`
       : isSos
-      ? `vp-sos-${data.targetId || 'alert'}`
+      ? `vp-sos-${alertId || 'alert'}`
       : `vp-${type}`;
 
   const options = {
@@ -47,13 +48,15 @@ self.addEventListener('push', (event) => {
     renotify: true,
     requireInteraction: isSos || isCall,
     vibrate: isSos
-      ? [300, 120, 300, 120, 400]
+      ? [400, 100, 400, 100, 500, 100, 400]
       : isCall
       ? [400, 200, 400, 200, 400]
       : [60, 40, 60],
     data: {
+      url: data.url || '/',
       targetScreen: data.targetScreen || (isSos ? 'admin_sos_reports' : type === 'support' ? 'support' : 'notifications'),
-      targetId: data.targetId || '',
+      targetId: data.targetId || alertId || '',
+      alertId,
       callId,
       callType,
       type,
@@ -97,14 +100,22 @@ self.addEventListener('notificationclick', (event) => {
   }
 
   const targetScreen = data.targetScreen || 'notifications';
-  const targetId = data.targetId ? `&id=${encodeURIComponent(data.targetId)}` : '';
-  const targetUrl = `/?notif=${encodeURIComponent(targetScreen)}${targetId}`;
+  const alertId = data.alertId || data.targetId || '';
+  const targetIdParam = data.targetId ? `&id=${encodeURIComponent(data.targetId)}` : '';
+  const alertIdParam = alertId ? `&alertId=${encodeURIComponent(alertId)}` : '';
+  const targetUrl = data.url && data.url !== '/' ? data.url : `/?notif=${encodeURIComponent(targetScreen)}${targetIdParam}${alertIdParam}`;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {
         if ('focus' in client) {
-          client.postMessage({ type: 'VP_NOTIF_CLICK', targetScreen, targetId: data.targetId || '' });
+          client.postMessage({
+            type: 'VP_NOTIF_CLICK',
+            notifType: type || 'system',
+            targetScreen,
+            targetId: data.targetId || '',
+            alertId,
+          });
           return client.focus();
         }
       }

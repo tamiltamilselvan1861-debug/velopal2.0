@@ -51,8 +51,29 @@ export function normalizeSoundPrefs(raw?: Partial<SoundPrefs> | null): SoundPref
 
 let audioCtx: AudioContext | null = null;
 let audioUnlocked = false;
+const audioListeners = new Set<(unlocked: boolean) => void>();
 let sosStopTimer: ReturnType<typeof setTimeout> | null = null;
+let sosLoopTimer: ReturnType<typeof setInterval> | null = null;
+let sosLoopActive = false;
+let sosLoopEscalated = false;
 let activeSosNodes: Array<{ stop: () => void }> = [];
+
+function notifyAudioUnlock(val: boolean): void {
+  audioListeners.forEach((fn) => {
+    try {
+      fn(val);
+    } catch {
+      // ignore
+    }
+  });
+}
+
+export function subscribeAudioUnlock(listener: (unlocked: boolean) => void): () => void {
+  audioListeners.add(listener);
+  return () => {
+    audioListeners.delete(listener);
+  };
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -91,6 +112,7 @@ export async function unlockAudio(): Promise<boolean> {
     osc.start();
     osc.stop(ctx.currentTime + 0.01);
     audioUnlocked = true;
+    notifyAudioUnlock(true);
     return true;
   } catch {
     return false;
@@ -211,7 +233,7 @@ export function previewTune(tune: SoundTuneId, volume = 0.7): void {
   });
 }
 
-export function stopSosSiren(): void {
+function stopActiveSosBurstNodes(): void {
   if (sosStopTimer) {
     clearTimeout(sosStopTimer);
     sosStopTimer = null;
@@ -226,14 +248,48 @@ export function stopSosSiren(): void {
   activeSosNodes = [];
 }
 
-/**
- * Separate loud SOS siren — ALWAYS ignores quiet hours, mute switch, and user volume.
- */
-export function playSosSiren(durationMs = 2800): void {
-  stopSosSiren();
+export function stopSosSiren(): void {
+  const wasActive = sosLoopActive || activeSosNodes.length > 0 || sosStopTimer !== null;
+  sosLoopActive = false;
+  sosLoopEscalated = false;
+  if (sosLoopTimer) {
+    clearInterval(sosLoopTimer);
+    sosLoopTimer = null;
+  }
+  stopActiveSosBurstNodes();
+  if (!wasActive) return;
   try {
-    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      navigator.vibrate([220, 100, 220, 100, 320, 100, 220]);
+    const ua = (navigator as unknown as { userActivation?: { hasBeenActive?: boolean } }).userActivation;
+    if (
+      typeof navigator !== 'undefined' &&
+      typeof navigator.vibrate === 'function' &&
+      (!ua || ua.hasBeenActive)
+    ) {
+      navigator.vibrate(0);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function isSosSirenLooping(): boolean {
+  return sosLoopActive;
+}
+
+function playSosBurst(durationMs = 2600, escalated = false): void {
+  stopActiveSosBurstNodes();
+  try {
+    const ua = (navigator as unknown as { userActivation?: { hasBeenActive?: boolean } }).userActivation;
+    if (
+      typeof navigator !== 'undefined' &&
+      typeof navigator.vibrate === 'function' &&
+      (!ua || ua.hasBeenActive)
+    ) {
+      navigator.vibrate(
+        escalated
+          ? [380, 90, 380, 90, 480, 90, 380]
+          : [220, 100, 220, 100, 320, 100, 220]
+      );
     }
   } catch {
     // ignore
@@ -249,18 +305,19 @@ export function playSosSiren(durationMs = 2800): void {
       const master = ctx.createGain();
 
       osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(880, now);
+      osc.frequency.setValueAtTime(escalated ? 960 : 880, now);
 
       lfo.type = 'sine';
-      lfo.frequency.setValueAtTime(2.6, now);
-      lfoGain.gain.setValueAtTime(260, now);
+      lfo.frequency.setValueAtTime(escalated ? 4.6 : 2.6, now);
+      lfoGain.gain.setValueAtTime(escalated ? 320 : 260, now);
 
       lfo.connect(lfoGain);
       lfoGain.connect(osc.frequency);
 
+      const peakGain = escalated ? 0.58 : 0.45;
       master.gain.setValueAtTime(0.001, now);
-      master.gain.linearRampToValueAtTime(0.45, now + 0.04);
-      master.gain.setValueAtTime(0.45, now + durationMs / 1000 - 0.15);
+      master.gain.linearRampToValueAtTime(peakGain, now + 0.04);
+      master.gain.setValueAtTime(peakGain, now + Math.max(0.2, durationMs / 1000 - 0.12));
       master.gain.exponentialRampToValueAtTime(0.001, now + durationMs / 1000);
 
       osc.connect(master);
@@ -276,6 +333,8 @@ export function playSosSiren(durationMs = 2800): void {
         activeSosNodes = [];
         sosStopTimer = null;
       }, durationMs);
+      audioUnlocked = true;
+      notifyAudioUnlock(true);
     } catch {
       // ignore
     }
@@ -285,6 +344,39 @@ export function playSosSiren(durationMs = 2800): void {
   } else {
     start();
   }
+}
+
+/**
+ * Separate loud SOS siren — ALWAYS ignores quiet hours, mute switch, and user volume.
+ */
+export function playSosSiren(durationMs = 2800, escalated = false): void {
+  playSosBurst(durationMs, escalated);
+}
+
+/**
+ * Continuous looping SOS siren + strong vibration for unacknowledged alerts on Admin.
+ * Increases repeat rate and siren cadence when escalated === true (>= 60s unacknowledged).
+ */
+export function startSosSirenLoop(options?: { escalated?: boolean; forceRestart?: boolean }): void {
+  const escalated = Boolean(options?.escalated);
+  if (sosLoopActive && sosLoopEscalated === escalated && !options?.forceRestart) {
+    return;
+  }
+  if (sosLoopTimer) {
+    clearInterval(sosLoopTimer);
+    sosLoopTimer = null;
+  }
+  sosLoopActive = true;
+  sosLoopEscalated = escalated;
+
+  const burstMs = escalated ? 1650 : 2500;
+  const repeatEveryMs = escalated ? 1850 : 2900;
+
+  playSosBurst(burstMs, escalated);
+  sosLoopTimer = setInterval(() => {
+    if (!sosLoopActive) return;
+    playSosBurst(burstMs, sosLoopEscalated);
+  }, repeatEveryMs);
 }
 
 export function playNotificationSound(

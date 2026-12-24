@@ -26,6 +26,7 @@ import {
   resendVerificationEmail,
   sendEmailSignInLink,
   sendSosEmail,
+  sendSosEscalationEmail,
   signInWithGoogle,
   signOutUser,
   testConnection,
@@ -43,7 +44,18 @@ import type {
   UserMode,
   UserProfile,
 } from './types';
-import { isLowEndDevice, sanitizeErrorMessage } from './utils/logic';
+import {
+  detectAdminBookingChanges,
+  formatINR,
+  getSosEscalationState,
+  hasUnreadCityPosts,
+  isLiveOrActiveBookingSosEnlarged,
+  isLowEndDevice,
+  sanitizeErrorMessage,
+  shouldShowFloatingSos,
+  type AdminBookingSnapshotEntry,
+  type FloatingSosOverlayKind,
+} from './utils/logic';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { GlassBackground } from './components/glass/GlassBackground';
 import { BottomSheet, ToastBanner, type ToastItem } from './components/glass/GlassUI';
@@ -72,14 +84,24 @@ import {
   PermissionsPage,
 } from './components/pages/PermissionsPage';
 import { EditProfilePage } from './components/pages/EditProfilePage';
-import { UpiAutoVerifyPage } from './components/pages/UpiAutoVerifyPage';
 import {
   refreshFcmToken,
   registerServiceWorkers,
+  requestAndSaveFcmToken,
   setupForegroundMessageListener,
+  showSystemNotification,
 } from './lib/push';
-import { DEFAULT_NOTIFICATION_PREFS, isInQuietHours, playNotificationSound, playSosSiren, stopSosSiren, unlockAudio } from './lib/sound';
-import { readPendingUpiSession } from './lib/upi';
+import {
+  DEFAULT_NOTIFICATION_PREFS,
+  isAudioUnlocked,
+  isInQuietHours,
+  playNotificationSound,
+  playSosSiren,
+  startSosSirenLoop,
+  stopSosSiren,
+  subscribeAudioUnlock,
+  unlockAudio,
+} from './lib/sound';
 import { readCachedSoundPrefs, writeCachedSoundPrefs } from './lib/soundPrefsStore';
 import {
   checkComebackReminder,
@@ -109,9 +131,18 @@ import {
   AdminSimpleListPage,
   AdminVerificationsPage,
 } from './components/pages/AdminPages';
+import { AdminBookingsPage } from './components/pages/AdminBookingsPage';
+import { AdminPostsPage } from './components/pages/AdminPostsPage';
+import { PostsPage } from './components/pages/PostsPage';
 import { AdminSupportPage, SupportPage } from './components/pages/SupportPages';
 import { AdminProfileActivityPage } from './components/pages/AdminProfileActivityPage';
 import { emitAdminProfileActivity } from './lib/profileActivity';
+import {
+  readBlockedPostAuthors,
+  readPosts,
+  readPostsLastVisitedMs,
+  subscribePostsStore,
+} from './lib/postsStore';
 import { ActiveSosScreen, AdminSosOverlay } from './components/sos/SosOverlays';
 import { CallOverlay } from './components/chat/CallOverlay';
 import {
@@ -122,6 +153,7 @@ import {
 } from './lib/webrtc';
 
 const SUBPAGE_TITLES: Record<Exclude<SubPage, null>, string> = {
+  posts: 'Posts',
   notifications: 'Notifications',
   receipts: 'Payment Receipts',
   terms: 'Terms & Conditions',
@@ -139,11 +171,12 @@ const SUBPAGE_TITLES: Record<Exclude<SubPage, null>, string> = {
   admin_dashboard: 'Admin Panel',
   admin_analytics: 'Platform Analytics',
   admin_verifications: 'Partner Verification',
-  admin_payments: 'Payments',
+  admin_payments: 'Payment Proofs',
   admin_receipts: 'Payment Receipts',
   admin_payouts: 'Payouts',
   admin_refunds: 'Refunds',
   admin_reviews: 'Reviews Moderation',
+  admin_posts: 'Posts Moderation',
   admin_support: 'Support Desk',
   admin_qr_history: 'QR Check-In Audit',
   admin_no_shows: 'No-Shows & Penalties',
@@ -157,7 +190,6 @@ const SUBPAGE_TITLES: Record<Exclude<SubPage, null>, string> = {
   admin_errors: 'Error Logs',
   admin_self_check: 'Self-check',
   admin_settings: 'Admin Settings',
-  upi_auto_verify: 'UPI Auto-Verify',
 };
 
 function VeloPalApp() {
@@ -184,7 +216,7 @@ function VeloPalApp() {
   });
 
   const [phase, setPhase] = useState<'splash' | 'onboarding' | 'app'>(() => {
-    if (autoStart || sharedTripId || params.get('page') === 'upi_auto_verify') return 'app';
+    if (autoStart || sharedTripId) return 'app';
     try {
       if (localStorage.getItem('vp_onboarded') === 'true') return 'app';
     } catch {
@@ -204,17 +236,19 @@ function VeloPalApp() {
     }
   });
 
-  const [activeTab, setActiveTab] = useState<AppTab>(() =>
-    readPendingUpiSession() ? 'bookings' : 'home'
-  );
-  const [subPage, setSubPage] = useState<SubPage>(() =>
-    params.get('page') === 'upi_auto_verify' ? 'upi_auto_verify' : null
-  );
+  const [activeTab, setActiveTab] = useState<AppTab>('home');
+  const [subPage, setSubPage] = useState<SubPage>(() => {
+    if (typeof window !== 'undefined' && window.location.pathname === '/posts') return 'posts';
+    return null;
+  });
   const [activeChatBookingId, setActiveChatBookingId] = useState<string | null>(null);
   const [trackingBooking, setTrackingBooking] = useState<Booking | null>(null);
   const [selectedDistrict, setSelectedDistrict] = useState('Chennai');
   const [selectedCity, setSelectedCity] = useState('');
   const [unreadCount, setUnreadCount] = useState(0);
+  const [postsRevision, setPostsRevision] = useState(0);
+  const [activeBookingFlags, setActiveBookingFlags] = useState<Array<{ status?: string; trackerStage?: string }>>([]);
+  const [overlayModalKind, setOverlayModalKind] = useState<FloatingSosOverlayKind>('none');
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const [toast, setToast] = useState<ToastItem | null>(null);
 
@@ -230,6 +264,19 @@ function VeloPalApp() {
 
   const [myActiveSos, setMyActiveSos] = useState<SosAlert | null>(null);
   const [adminSosAlerts, setAdminSosAlerts] = useState<SosAlert[]>([]);
+  const [focusSosAlertId, setFocusSosAlertId] = useState<string | null>(() => {
+    const initialAlert = params.get('alertId') || params.get('alert') || '';
+    return initialAlert || null;
+  });
+  const [alarmModeOn, setAlarmModeOn] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('vp_admin_alarm_mode') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [audioReady, setAudioReady] = useState<boolean>(() => isAudioUnlocked());
+  const [wakeLockActive, setWakeLockActive] = useState<boolean>(false);
   const [adminActivityUnread, setAdminActivityUnread] = useState(0);
   const [emailLinkPromptOpen, setEmailLinkPromptOpen] = useState(false);
   const [emailLinkConfirmInput, setEmailLinkConfirmInput] = useState('');
@@ -254,6 +301,9 @@ function VeloPalApp() {
   const comebackCheckedRef = useRef<string | null>(null);
   const seenAdminSosIdsRef = useRef<Set<string>>(new Set());
   const adminSosInitialRef = useRef(true);
+  const seenAdminBookingsMapRef = useRef<Map<string, AdminBookingSnapshotEntry>>(new Map());
+  const adminBookingsInitialRef = useRef(true);
+  const wakeLockRef = useRef<{ release?: () => Promise<void>; addEventListener?: (ev: string, fn: () => void) => void } | null>(null);
 
   const showToast = useCallback(
     (message: string, tone: 'info' | 'success' | 'error' = 'info', actionLabel?: string, onAction?: () => void) => {
@@ -303,8 +353,38 @@ function VeloPalApp() {
     void registerServiceWorkers();
   }, []);
 
-  // Unlock Web Audio API on first user tap/key gesture for cute notification sounds & SOS siren
+  // Sync /posts route with subPage and browser history
   useEffect(() => {
+    const onPopState = () => {
+      if (window.location.pathname === '/posts') {
+        setSubPage('posts');
+      } else {
+        setSubPage((prev) => (prev === 'posts' ? null : prev));
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    return subscribePostsStore(() => setPostsRevision((r) => r + 1));
+  }, []);
+
+  const navigateSubPage = useCallback((next: SubPage) => {
+    setSubPage(next);
+    setOverlayModalKind('none');
+    if (typeof window === 'undefined') return;
+    if (next === 'posts' && window.location.pathname !== '/posts') {
+      window.history.pushState({}, '', '/posts');
+    } else if (next !== 'posts' && window.location.pathname === '/posts') {
+      window.history.pushState({}, '', '/');
+    }
+  }, []);
+
+  // Unlock Web Audio API on first user tap/key gesture & track live unlock status
+  useEffect(() => {
+    setAudioReady(isAudioUnlocked());
+    const unsubUnlock = subscribeAudioUnlock((unlocked) => setAudioReady(unlocked));
     const onFirstGesture = () => {
       void unlockAudio();
       window.removeEventListener('pointerdown', onFirstGesture);
@@ -313,6 +393,7 @@ function VeloPalApp() {
     window.addEventListener('pointerdown', onFirstGesture, { passive: true });
     window.addEventListener('keydown', onFirstGesture);
     return () => {
+      unsubUnlock();
       window.removeEventListener('pointerdown', onFirstGesture);
       window.removeEventListener('keydown', onFirstGesture);
     };
@@ -427,6 +508,15 @@ function VeloPalApp() {
         return;
       }
       if (e.data?.type === 'VP_NOTIF_CLICK') {
+        const clickedAlertId =
+          typeof e.data.alertId === 'string' && e.data.alertId
+            ? e.data.alertId
+            : typeof e.data.targetId === 'string'
+            ? e.data.targetId
+            : '';
+        if (e.data.targetScreen === 'admin_sos_reports' && clickedAlertId) {
+          setFocusSosAlertId(clickedAlertId);
+        }
         const route = resolveNotificationRoute({
           type: typeof e.data.notifType === 'string' ? e.data.notifType : undefined,
           targetScreen: typeof e.data.targetScreen === 'string' ? e.data.targetScreen : 'notifications',
@@ -453,15 +543,28 @@ function VeloPalApp() {
     if (!firebaseUser?.uid) return;
     const url = new URL(window.location.href);
     const notifTarget = url.searchParams.get('notif');
-    if (!notifTarget) return;
+    const alertParam =
+      url.searchParams.get('alertId') ||
+      url.searchParams.get('id') ||
+      url.searchParams.get('alert') ||
+      '';
+    if (!notifTarget && !alertParam) return;
+    if (alertParam && (notifTarget === 'admin_sos_reports' || url.searchParams.has('alertId') || url.searchParams.has('alert'))) {
+      setFocusSosAlertId(alertParam);
+    }
     url.searchParams.delete('notif');
+    url.searchParams.delete('alertId');
+    url.searchParams.delete('id');
+    url.searchParams.delete('alert');
     window.history.replaceState({}, document.title, url.pathname + url.search);
-    const route = resolveNotificationRoute({ targetScreen: notifTarget });
-    if (route.subPage) {
-      setSubPage(route.subPage as SubPage);
-    } else if (route.tab) {
-      setSubPage(null);
-      setActiveTab(route.tab);
+    if (notifTarget) {
+      const route = resolveNotificationRoute({ targetScreen: notifTarget });
+      if (route.subPage) {
+        setSubPage(route.subPage as SubPage);
+      } else if (route.tab) {
+        setSubPage(null);
+        setActiveTab(route.tab);
+      }
     }
   }, [firebaseUser?.uid]);
 
@@ -715,6 +818,38 @@ function VeloPalApp() {
       }
     );
 
+    let custActive: Array<{ status?: string; trackerStage?: string }> = [];
+    let partActive: Array<{ status?: string; trackerStage?: string }> = [];
+    const syncActiveFlags = () => setActiveBookingFlags([...custActive, ...partActive]);
+    const unsubCustActive = onSnapshot(
+      query(collection(db, 'bookings'), where('customerId', '==', u.uid), where('status', '==', 'confirmed'), limit(10)),
+      (snap) => {
+        custActive = snap.docs.map((d) => ({
+          status: String(d.data().status || ''),
+          trackerStage: d.data().trackerStage ? String(d.data().trackerStage) : undefined,
+        }));
+        syncActiveFlags();
+      },
+      () => {
+        custActive = [];
+        syncActiveFlags();
+      }
+    );
+    const unsubPartActive = onSnapshot(
+      query(collection(db, 'bookings'), where('partnerId', '==', u.uid), where('status', '==', 'confirmed'), limit(10)),
+      (snap) => {
+        partActive = snap.docs.map((d) => ({
+          status: String(d.data().status || ''),
+          trackerStage: d.data().trackerStage ? String(d.data().trackerStage) : undefined,
+        }));
+        syncActiveFlags();
+      },
+      () => {
+        partActive = [];
+        syncActiveFlags();
+      }
+    );
+
     return () => {
       unsubUser();
       unsubNearbyPartners();
@@ -723,6 +858,8 @@ function VeloPalApp() {
       unsubMySos();
       unsubIncomingCalls();
       unsubFcm();
+      unsubCustActive();
+      unsubPartActive();
     };
   }, [authStatus.state, authStatus.user]);
 
@@ -744,11 +881,7 @@ function VeloPalApp() {
           list.forEach((a) => seenAdminSosIdsRef.current.add(a.id));
           adminSosInitialRef.current = false;
         } else {
-          const hasNew = list.some((a) => !seenAdminSosIdsRef.current.has(a.id));
           list.forEach((a) => seenAdminSosIdsRef.current.add(a.id));
-          if (hasNew) {
-            playNotificationSound(undefined, undefined, true);
-          }
         }
         setAdminSosAlerts(list);
       },
@@ -765,11 +898,178 @@ function VeloPalApp() {
         setAdminActivityUnread(0);
       }
     );
+    const unsubAdminBookings = onSnapshot(
+      query(collection(db, 'bookings'), limit(100)),
+      (snap) => {
+        const nextBookings = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Booking, 'id'>) }));
+        if (adminBookingsInitialRef.current) {
+          const initMap = new Map<string, AdminBookingSnapshotEntry>();
+          nextBookings.forEach((b) => initMap.set(b.id, { status: b.status, trackerStage: b.trackerStage }));
+          seenAdminBookingsMapRef.current = initMap;
+          adminBookingsInitialRef.current = false;
+          return;
+        }
+        const diff = detectAdminBookingChanges(seenAdminBookingsMapRef.current, nextBookings);
+        seenAdminBookingsMapRef.current = diff.nextMap;
+        if (diff.added.length > 0) {
+          const latest = diff.added[0];
+          const detail = `${latest.customerName} booked ${latest.partnerName} (${latest.city}) · ${formatINR(latest.amount)}`;
+          playNotificationSound(userProfileRef.current?.soundPrefs, undefined, false);
+          showToast(
+            diff.added.length === 1
+              ? `New Booking Received! ${detail}`
+              : `New Booking Received! (${diff.added.length} new bookings)`,
+            'info',
+            'View',
+            () => setSubPage('admin_bookings')
+          );
+          void showSystemNotification('New Booking Received!', detail, {
+            tag: `admin_booking_${latest.id}`,
+            targetScreen: 'admin_bookings',
+            targetId: latest.id,
+          });
+        } else if (diff.statusChanged.length > 0) {
+          const changed = diff.statusChanged[0].booking;
+          playNotificationSound(userProfileRef.current?.soundPrefs, undefined, false);
+          showToast(
+            `Booking #${changed.id.slice(0, 8)}: ${changed.customerName} → ${changed.partnerName} updated to ${changed.status.replace(/_/g, ' ')}`,
+            'info',
+            'Open',
+            () => setSubPage('admin_bookings')
+          );
+        }
+      },
+      () => {}
+    );
     return () => {
       unsubSos();
       unsubProfileActivity();
+      unsubAdminBookings();
     };
-  }, [authStatus.isAdmin]);
+  }, [authStatus.isAdmin, showToast]);
+
+  const requestAdminWakeLock = useCallback(async () => {
+    const nav = navigator as unknown as {
+      wakeLock?: {
+        request: (type: 'screen') => Promise<{
+          release?: () => Promise<void>;
+          addEventListener?: (ev: string, fn: () => void) => void;
+        }>;
+      };
+    };
+    if (!nav.wakeLock || document.visibilityState !== 'visible') return false;
+    try {
+      if (wakeLockRef.current) return true;
+      const sentinel = await nav.wakeLock.request('screen');
+      wakeLockRef.current = sentinel;
+      setWakeLockActive(true);
+      sentinel.addEventListener?.('release', () => {
+        wakeLockRef.current = null;
+        setWakeLockActive(false);
+      });
+      return true;
+    } catch {
+      setWakeLockActive(false);
+      return false;
+    }
+  }, []);
+
+  const releaseAdminWakeLock = useCallback(async () => {
+    const cur = wakeLockRef.current;
+    wakeLockRef.current = null;
+    setWakeLockActive(false);
+    if (cur?.release) {
+      await cur.release().catch(() => {});
+    }
+  }, []);
+
+  const handleEnableEmergencyAlerts = useCallback(async () => {
+    const soundOk = await unlockAudio();
+    setAudioReady(soundOk);
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      await Notification.requestPermission().catch(() => {});
+    }
+    if (authStatus.user?.uid && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      await requestAndSaveFcmToken(authStatus.user.uid).catch(() => {});
+    }
+    if (authStatus.isAdmin) {
+      await requestAdminWakeLock();
+    }
+    showToast(
+      soundOk ? 'Emergency sound & alert permissions ready.' : 'Emergency alerts updated.',
+      'success'
+    );
+  }, [authStatus.isAdmin, authStatus.user?.uid, requestAdminWakeLock, showToast]);
+
+  const handleToggleAlarmMode = useCallback(
+    async (next: boolean) => {
+      setAlarmModeOn(next);
+      try {
+        localStorage.setItem('vp_admin_alarm_mode', String(next));
+      } catch {
+        // ignore
+      }
+      if (next) {
+        await handleEnableEmergencyAlerts();
+      } else if (adminSosAlerts.length === 0) {
+        await releaseAdminWakeLock();
+      }
+    },
+    [adminSosAlerts.length, handleEnableEmergencyAlerts, releaseAdminWakeLock]
+  );
+
+  // Admin Alarm Mode Wake Lock lifecycle (re-acquires automatically when returning to tab)
+  useEffect(() => {
+    const shouldHold = authStatus.isAdmin && (alarmModeOn || adminSosAlerts.length > 0);
+    if (!shouldHold) {
+      void releaseAdminWakeLock();
+      return;
+    }
+    void requestAdminWakeLock();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        void requestAdminWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [alarmModeOn, adminSosAlerts.length, authStatus.isAdmin, releaseAdminWakeLock, requestAdminWakeLock]);
+
+  // Continuous looping Admin SOS siren for active unacknowledged alerts + 60s escalation + visibility resume
+  useEffect(() => {
+    const unackAlerts = authStatus.isAdmin
+      ? adminSosAlerts.filter((a) => a.status === 'active')
+      : [];
+    if (unackAlerts.length === 0) {
+      stopSosSiren();
+      return;
+    }
+
+    const syncSiren = (forceRestart = false) => {
+      const now = Date.now();
+      const escalated = unackAlerts.some((a) => getSosEscalationState(a, now).isEscalated60s);
+      startSosSirenLoop({ escalated, forceRestart });
+    };
+
+    syncSiren(false);
+    const escalationTimer = window.setInterval(() => syncSiren(false), 3000);
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        void unlockAudio();
+        syncSiren(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('focus', onResume);
+    return () => {
+      window.clearInterval(escalationTimer);
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('focus', onResume);
+      stopSosSiren();
+    };
+  }, [adminSosAlerts, authStatus.isAdmin]);
 
   // Keep updating user's live SOS GPS every 5s
   useEffect(() => {
@@ -891,6 +1191,9 @@ function VeloPalApp() {
         verifiedName: userProfile.verifiedName || '',
         role: mode,
         photoURL: userProfile.photoURL || '',
+        phone: userProfile.phone || '',
+        city: userProfile.city || selectedCity || '',
+        district: userProfile.district || selectedDistrict || '',
         verified: userProfile.partnerStatus === 'approved',
         emergencyContact: userProfile.emergencyContact || null,
         lat: null,
@@ -898,6 +1201,7 @@ function VeloPalApp() {
         trail: [],
         locationDenied: false,
         lastLocationAt: Date.now(),
+        createdAtMs: Date.now(),
         status: 'active',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -977,45 +1281,6 @@ function VeloPalApp() {
   }
 
   if (authStatus.state === 'signed_out') {
-    if (subPage === 'upi_auto_verify') {
-      const guestProfile: UserProfile = {
-        uid: 'guest',
-        displayName: 'Member',
-        photoURL: '',
-        is18Confirmed: true,
-        partnerStatus: 'not_submitted',
-      };
-      return (
-        <>
-          <GlassBackground reduceEffects={reduceEffects} />
-          <div className="relative z-10 min-h-screen max-w-5xl mx-auto px-4 py-6 sm:py-10 flex flex-col gap-5">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-base font-extrabold tracking-tight text-slate-900 dark:text-white">
-                VeloPal
-              </span>
-              <GlassButton
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  const url = new URL(window.location.href);
-                  url.searchParams.delete('page');
-                  window.history.replaceState({}, document.title, url.pathname + url.search);
-                  setSubPage(null);
-                }}
-              >
-                Sign in to VeloPal
-              </GlassButton>
-            </div>
-            <UpiAutoVerifyPage
-              userProfile={guestProfile}
-              settings={settings}
-              showToast={showToast}
-            />
-          </div>
-          <ToastBanner toast={toast} onDismiss={() => setToast(null)} />
-        </>
-      );
-    }
     return (
       <>
         <GlassBackground reduceEffects={reduceEffects} />
@@ -1118,9 +1383,44 @@ function VeloPalApp() {
   const effectiveActiveTab: AppTab =
     !authStatus.isAdmin && subPage?.startsWith('admin_') ? 'home' : activeTab;
 
+  const hasNewCityPosts =
+    postsRevision >= 0 &&
+    hasUnreadCityPosts({
+      posts: readPosts(),
+      currentUid: effectiveProfile.uid,
+      userCity: selectedCity || effectiveProfile.city,
+      userDistrict: selectedDistrict || effectiveProfile.district,
+      lastVisitedMs: readPostsLastVisitedMs(effectiveProfile.uid),
+      blockedAuthorIds: readBlockedPostAuthors(effectiveProfile.uid),
+    });
+
+  const enlargeSos = isLiveOrActiveBookingSosEnlarged({
+    subPage: safeSubPage,
+    activeBookings: activeBookingFlags,
+  });
+
+  const showFloatingSos = shouldShowFloatingSos({
+    hasActiveSosOverlay: Boolean(
+      myActiveSos || (authStatus.isAdmin && adminSosAlerts.length > 0) || activeCall
+    ),
+    activeTab: effectiveActiveTab,
+    subPage: safeSubPage,
+    modalKind: emailLinkPromptOpen ? 'other_modal' : overlayModalKind,
+    activeBookings: activeBookingFlags,
+  });
+
   const renderContent = () => {
     if (safeSubPage) {
       switch (safeSubPage) {
+        case 'posts':
+          return (
+            <PostsPage
+              userProfile={effectiveProfile}
+              selectedDistrict={selectedDistrict}
+              selectedCity={selectedCity}
+              showToast={showToast}
+            />
+          );
         case 'notifications':
           return (
             <NotificationsPage
@@ -1133,10 +1433,10 @@ function VeloPalApp() {
                   if (target && target.startsWith('partner_') && mode === 'customer') {
                     setMode('partner');
                   }
-                  setSubPage(target);
+                  navigateSubPage(target);
                   return;
                 }
-                setSubPage(null);
+                navigateSubPage(null);
                 if (route.tab === 'chat' && route.bookingId) {
                   setActiveChatBookingId(route.bookingId);
                 }
@@ -1153,7 +1453,14 @@ function VeloPalApp() {
         case 'privacy':
           return <PrivacyPage />;
         case 'emergency':
-          return <EmergencyContactPage userProfile={effectiveProfile} showToast={showToast} />;
+          return (
+            <EmergencyContactPage
+              userProfile={effectiveProfile}
+              showToast={showToast}
+              onTriggerSos={handleTriggerSos}
+              onShortTapSos={() => showToast('Hold 2 seconds to send SOS', 'info')}
+            />
+          );
         case 'permissions':
           return <PermissionsPage userProfile={effectiveProfile} showToast={showToast} />;
         case 'profile_edit':
@@ -1178,6 +1485,16 @@ function VeloPalApp() {
               emailVerified={authStatus.emailVerified}
               onOpenPrivacy={() => setSubPage('privacy')}
               onOpenPermissions={() => setSubPage('permissions')}
+              onResetSosPosition={() => {
+                try {
+                  localStorage.removeItem('vp_sos_y');
+                  localStorage.removeItem('vp_sos_y_posts');
+                } catch {
+                  // ignore
+                }
+                window.dispatchEvent(new Event('vp:sos-position-reset'));
+                showToast('SOS position reset above Profile tab.', 'success');
+              }}
               showToast={showToast}
             />
           );
@@ -1194,7 +1511,19 @@ function VeloPalApp() {
         case 'live_tracking':
           return <LiveTrackingPage booking={trackingBooking} userProfile={effectiveProfile} mode={mode} showToast={showToast} />;
         case 'admin_dashboard':
-          return <AdminDashboardPage settings={settings} onOpenSubPage={setSubPage} showToast={showToast} onTriggerConfetti={fireConfetti} />;
+          return (
+            <AdminDashboardPage
+              settings={settings}
+              onOpenSubPage={setSubPage}
+              showToast={showToast}
+              onTriggerConfetti={fireConfetti}
+              alarmModeOn={alarmModeOn}
+              onToggleAlarmMode={handleToggleAlarmMode}
+              wakeLockActive={wakeLockActive}
+              audioReady={audioReady}
+              onEnableAlerts={handleEnableEmergencyAlerts}
+            />
+          );
         case 'admin_analytics':
           return <AdminAnalyticsPage settings={settings} onOpenSubPage={setSubPage} showToast={showToast} />;
         case 'admin_verifications':
@@ -1209,6 +1538,8 @@ function VeloPalApp() {
           return <AdminRefundsPage showToast={showToast} />;
         case 'admin_reviews':
           return <AdminReviewsPage showToast={showToast} />;
+        case 'admin_posts':
+          return <AdminPostsPage showToast={showToast} />;
         case 'admin_support':
           return (
             <AdminSupportPage
@@ -1222,9 +1553,9 @@ function VeloPalApp() {
         case 'admin_no_shows':
           return <AdminNoShowsPage settings={settings} showToast={showToast} />;
         case 'admin_bookings':
-          return <AdminSimpleListPage kind="bookings" showToast={showToast} />;
+          return <AdminBookingsPage settings={settings} showToast={showToast} onTriggerConfetti={fireConfetti} />;
         case 'admin_users':
-          return <AdminSimpleListPage kind="users" showToast={showToast} />;
+          return <AdminSimpleListPage key="users" kind="users" showToast={showToast} />;
         case 'admin_profile_activity':
           return (
             <AdminProfileActivityPage
@@ -1236,32 +1567,27 @@ function VeloPalApp() {
         case 'admin_notifications':
           return <AdminNotificationsPage showToast={showToast} />;
         case 'admin_sos_reports':
-          return <AdminSimpleListPage kind="sos_reports" showToast={showToast} />;
+          return <AdminSimpleListPage key="sos_reports" kind="sos_reports" showToast={showToast} />;
         case 'admin_active_meets':
-          return <AdminSimpleListPage kind="active_meets" showToast={showToast} />;
+          return <AdminSimpleListPage key="active_meets" kind="active_meets" showToast={showToast} />;
         case 'admin_health':
-          return <AdminSimpleListPage kind="health" showToast={showToast} />;
+          return <AdminSimpleListPage key="health" kind="health" showToast={showToast} />;
         case 'admin_errors':
-          return <AdminSimpleListPage kind="errors" showToast={showToast} />;
+          return <AdminSimpleListPage key="errors" kind="errors" showToast={showToast} />;
         case 'admin_self_check':
           return (
             <AdminSelfCheckPage
               settings={settings}
               adminUid={authStatus.user?.uid}
               adminEmail={authStatus.user?.email || undefined}
+              alarmModeOn={alarmModeOn}
+              wakeLockActive={wakeLockActive}
+              onEnableAlerts={handleEnableEmergencyAlerts}
               showToast={showToast}
             />
           );
         case 'admin_settings':
           return <AdminSettingsPage settings={settings} showToast={showToast} />;
-        case 'upi_auto_verify':
-          return (
-            <UpiAutoVerifyPage
-              userProfile={effectiveProfile}
-              settings={settings}
-              showToast={showToast}
-            />
-          );
       }
     }
 
@@ -1280,6 +1606,7 @@ function VeloPalApp() {
             showToast={showToast}
             reduceEffects={reduceEffects}
             onGoToBookings={() => setActiveTab('bookings')}
+            onModalVisibilityChange={setOverlayModalKind}
           />
         );
       case 'search':
@@ -1296,6 +1623,7 @@ function VeloPalApp() {
             showToast={showToast}
             reduceEffects={reduceEffects}
             onGoToBookings={() => setActiveTab('bookings')}
+            onModalVisibilityChange={setOverlayModalKind}
           />
         );
       case 'bookings':
@@ -1315,6 +1643,7 @@ function VeloPalApp() {
             }}
             onOpenEmergencyContact={() => setSubPage('emergency')}
             onSosCreated={(alert) => setMyActiveSos(alert)}
+            onModalVisibilityChange={setOverlayModalKind}
           />
         );
       case 'chat':
@@ -1328,6 +1657,7 @@ function VeloPalApp() {
             onStartCall={handleStartCall}
             onOpenEmergencyContact={() => setSubPage('emergency')}
             onSosCreated={(alert) => setMyActiveSos(alert)}
+            onModalVisibilityChange={setOverlayModalKind}
           />
         );
       case 'profile':
@@ -1337,7 +1667,7 @@ function VeloPalApp() {
             mode={mode}
             onChangeMode={handleChangeMode}
             isAdmin={authStatus.isAdmin}
-            onOpenSubPage={setSubPage}
+            onOpenSubPage={navigateSubPage}
             onGoBookings={() => setActiveTab('bookings')}
           />
         );
@@ -1354,16 +1684,16 @@ function VeloPalApp() {
       <AppShell
         activeTab={effectiveActiveTab}
         onSelectTab={(t) => {
-          setSubPage(null);
+          navigateSubPage(null);
           setActiveTab(t);
         }}
         subPage={safeSubPage}
         subPageTitle={safeSubPage ? SUBPAGE_TITLES[safeSubPage] : undefined}
         onBack={() => {
           if (safeSubPage && safeSubPage.startsWith('admin_') && safeSubPage !== 'admin_dashboard') {
-            setSubPage('admin_dashboard');
+            navigateSubPage('admin_dashboard');
           } else {
-            setSubPage(null);
+            navigateSubPage(null);
           }
         }}
         unreadCount={
@@ -1373,18 +1703,75 @@ function VeloPalApp() {
         }
         onOpenNotifications={() => {
           if (authStatus.isAdmin && safeSubPage?.startsWith('admin_')) {
-            setSubPage('admin_profile_activity');
+            navigateSubPage('admin_profile_activity');
           } else {
-            setSubPage('notifications');
+            navigateSubPage('notifications');
           }
         }}
+        hasNewCityPosts={hasNewCityPosts && safeSubPage !== 'posts'}
+        onOpenPosts={() => navigateSubPage('posts')}
         onTriggerSos={handleTriggerSos}
         onShortTapSos={() => showToast('Hold 2 seconds to send SOS', 'info')}
+        enlargeSos={enlargeSos}
+        hideFloatingSos={!showFloatingSos}
         isOffline={isOffline}
         adminSosCount={authStatus.isAdmin ? adminSosAlerts.length : 0}
-        onOpenAdminSos={authStatus.isAdmin ? () => setSubPage('admin_sos_reports') : undefined}
+        onOpenAdminSos={authStatus.isAdmin ? () => navigateSubPage('admin_sos_reports') : undefined}
         bannerSlot={
           <div className="flex flex-col gap-2">
+            {authStatus.isAdmin && adminSosAlerts.length > 0 && (
+              <div
+                data-testid="admin-sos-persistent-banner"
+                className="w-full rounded-2xl bg-gradient-to-r from-red-600 via-rose-600 to-red-700 border border-red-200/75 px-4 py-2.5 text-xs font-extrabold text-white shadow-[0_12px_30px_-8px_rgba(239,68,68,0.85)] flex flex-wrap items-center justify-between gap-2"
+              >
+                <span className="flex items-center gap-2">
+                  <span className="w-2.5 h-2.5 rounded-full bg-white animate-ping shrink-0" />
+                  <span>
+                    SOS active ({adminSosAlerts.length}) — {adminSosAlerts[0].name}
+                    {adminSosAlerts[0].status === 'active' ? ' (unacknowledged)' : ' (seen)'}
+                  </span>
+                </span>
+                <div className="flex items-center gap-2">
+                  {!audioReady && (
+                    <button
+                      type="button"
+                      onClick={() => void handleEnableEmergencyAlerts()}
+                      className="min-h-[34px] px-3 rounded-full bg-amber-300 text-slate-950 font-extrabold cursor-pointer"
+                    >
+                      Enable sound
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetId = adminSosAlerts[0]?.id || '';
+                      setFocusSosAlertId(null);
+                      window.setTimeout(() => setFocusSosAlertId(targetId), 10);
+                    }}
+                    className="min-h-[34px] px-3 rounded-full bg-white text-red-700 font-extrabold cursor-pointer"
+                  >
+                    Open SOS overlay
+                  </button>
+                </div>
+              </div>
+            )}
+            {authStatus.isAdmin &&
+              adminSosAlerts.length === 0 &&
+              (!audioReady || (typeof Notification !== 'undefined' && Notification.permission !== 'granted')) && (
+                <div
+                  data-testid="admin-enable-alerts-banner"
+                  className="w-full rounded-2xl bg-indigo-500/15 border border-indigo-400/40 px-4 py-2 text-xs font-bold text-slate-900 dark:text-white flex items-center justify-between gap-2"
+                >
+                  <span>Enable emergency alerts for instant loud SOS sirens &amp; notifications</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleEnableEmergencyAlerts()}
+                    className="min-h-[34px] px-3 rounded-full bg-rose-600 text-white text-[11px] font-extrabold shrink-0 cursor-pointer"
+                  >
+                    Enable emergency alerts
+                  </button>
+                </div>
+              )}
             <IOSInstallBanner />
             {!safeSubPage && effectiveActiveTab === 'home' && (
               <FirstLoginPermissionsCard
@@ -1448,6 +1835,16 @@ function VeloPalApp() {
           <ActiveSosScreen
             key={myActiveSos.id}
             alert={myActiveSos}
+            onEscalated60s={(elapsedSeconds) => {
+              void sendSosEscalationEmail({
+                alertId: myActiveSos.id,
+                userName: myActiveSos.name,
+                role: myActiveSos.role,
+                mapLink: `${window.location.origin}/?alert=${myActiveSos.id}`,
+                bookingSummary: myActiveSos.bookingSummary,
+                elapsedSeconds,
+              });
+            }}
             onStopSos={async () => {
               stopSosSiren();
               await updateDoc(doc(db, 'sos_alerts', myActiveSos.id), {
@@ -1465,9 +1862,16 @@ function VeloPalApp() {
           <AdminSosOverlay
             key="admin-sos-overlay"
             alerts={adminSosAlerts}
+            focusAlertId={focusSosAlertId}
+            audioReady={audioReady}
+            onUnlockAlerts={handleEnableEmergencyAlerts}
             onAcknowledge={async (id) => {
               stopSosSiren();
-              await updateDoc(doc(db, 'sos_alerts', id), { status: 'seen', updatedAt: serverTimestamp() });
+              await updateDoc(doc(db, 'sos_alerts', id), {
+                status: 'seen',
+                acknowledgedAt: Date.now(),
+                updatedAt: serverTimestamp(),
+              });
             }}
             onResolve={async (id, note) => {
               stopSosSiren();
@@ -1476,6 +1880,7 @@ function VeloPalApp() {
                 resolvedNote: note,
                 updatedAt: serverTimestamp(),
               });
+              setFocusSosAlertId((prev) => (prev === id ? null : prev));
               showToast('SOS alert resolved.', 'success');
             }}
           />

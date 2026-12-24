@@ -122,7 +122,9 @@
         "partnerExplanation": { "type": "string", "maxLength": 600 },
         "noShowPenaltyApplied": { "type": "boolean" },
         "refundProcessed": { "type": "boolean" },
-        "refundTxnRef": { "type": "string", "maxLength": 80 }
+        "refundTxnRef": { "type": "string", "maxLength": 80 },
+        "customerArchived": { "type": "boolean" },
+        "customerArchivedAt": { "type": "number" }
       },
       "required": ["id", "customerId", "partnerId", "activity", "date", "startTime", "durationHours", "meetingPlace", "hourlyRate", "amount", "status"]
     },
@@ -142,6 +144,8 @@
         "receiptId": { "type": "string", "maxLength": 64 },
         "walletCredited": { "type": "boolean" },
         "refunded": { "type": "boolean" },
+        "verificationNote": { "type": "string", "maxLength": 240 },
+        "verifiedByAdminAt": { "type": "number" },
         "status": { "type": "string", "enum": ["pending_verification", "approved", "rejected", "refund_processing", "refunded"] }
       },
       "required": ["bookingId", "customerId", "partnerId", "amount", "status"]
@@ -307,6 +311,7 @@
         "upiId": { "type": "string", "maxLength": 100 },
         "payeeName": { "type": "string", "maxLength": 60 },
         "merchantCode": { "type": "string", "maxLength": 4 },
+        "paymentProvider": { "type": "string", "enum": ["manual_upi", "merchant_upi_gateway"] },
         "receiverVpaStatus": { "type": "string", "enum": ["unconfigured", "format_valid_unverified", "verified_merchant", "unsupported"] },
         "vpaLastError": { "type": "string", "maxLength": 200 },
         "minRate": { "type": "number" },

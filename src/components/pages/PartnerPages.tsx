@@ -378,9 +378,11 @@ export const PartnerVerificationPage: React.FC<{
                 : 'Scroll to bottom to unlock checkbox'}
             </span>
           </label>
-          <GlassButton fullWidth disabled={!acceptedTerms} onClick={() => setStep('video')}>
-            Continue to live video check
-          </GlassButton>
+          <div data-sos-avoid="bottom-bar">
+            <GlassButton fullWidth disabled={!acceptedTerms} onClick={() => setStep('video')}>
+              Continue to live video check
+            </GlassButton>
+          </div>
         </GlassPanel>
       )}
 
@@ -425,7 +427,7 @@ export const PartnerVerificationPage: React.FC<{
 
           {camError && <p className="text-xs font-semibold text-rose-500">{camError}</p>}
 
-          <div className="flex flex-wrap gap-2">
+          <div data-sos-avoid="bottom-bar" className="flex flex-wrap gap-2">
             {!previewUrl ? (
               <GlassButton fullWidth onClick={recording ? stopRecordingEarly : startRecording}>
                 <VideoCamera size={18} weight="duotone" />
@@ -550,14 +552,16 @@ export const PartnerVerificationPage: React.FC<{
             className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white outline-none tabular-nums"
           />
 
-          <GlassButton
-            fullWidth
-            asyncState={submitState}
-            successLabel="Submitted!"
-            onClick={handleSubmit}
-          >
-            Submit verification
-          </GlassButton>
+          <div data-sos-avoid="bottom-bar">
+            <GlassButton
+              fullWidth
+              asyncState={submitState}
+              successLabel="Submitted!"
+              onClick={handleSubmit}
+            >
+              Submit verification
+            </GlassButton>
+          </div>
         </GlassPanel>
       )}
 
@@ -1141,6 +1145,10 @@ export const PartnerWalletPage: React.FC<{
 
   const handleWithdraw = async () => {
     if (requestingPayout) return;
+    if (hasPendingPayout) {
+      showToast('A withdrawal request is already pending Admin approval.', 'info');
+      return;
+    }
     const raw = Number(withdrawAmount || wallet?.availableBalance || 0);
     const amt = Number.isFinite(raw) ? Math.round(raw) : 0;
     if (!priv?.payoutUpiId) {
@@ -1264,18 +1272,32 @@ export const PartnerWalletPage: React.FC<{
       </div>
 
       <GlassPanel className="p-4 flex flex-col gap-3">
+        {hasPendingPayout && (
+          <p className="text-xs font-semibold text-amber-800 dark:text-amber-200 bg-amber-400/15 border border-amber-400/35 rounded-2xl px-3.5 py-2.5">
+            A payout request is already pending Admin approval. You can request another payout once it is processed.
+          </p>
+        )}
         <input
           type="number"
+          disabled={hasPendingPayout || (wallet?.availableBalance || 0) <= 0}
           value={withdrawAmount}
           onChange={(e) => setWithdrawAmount(e.target.value)}
           placeholder={`Amount (max ${formatINR(wallet?.availableBalance || 0)})`}
-          className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white outline-none tabular-nums"
+          className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white outline-none tabular-nums disabled:opacity-50"
         />
         <GlassButton
           fullWidth
           asyncState={requestingPayout ? 'loading' : 'idle'}
-          disabled={!priv?.payoutUpiId}
-          disabledReason={!priv?.payoutUpiId ? 'Add your UPI first' : undefined}
+          disabled={!priv?.payoutUpiId || hasPendingPayout || (wallet?.availableBalance || 0) <= 0}
+          disabledReason={
+            !priv?.payoutUpiId
+              ? 'Add your UPI first'
+              : hasPendingPayout
+              ? 'Payout request already pending Admin approval'
+              : (wallet?.availableBalance || 0) <= 0
+              ? 'No available balance yet'
+              : undefined
+          }
           onClick={handleWithdraw}
         >
           Let&apos;s go · Request payout

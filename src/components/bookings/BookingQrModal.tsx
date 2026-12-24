@@ -20,6 +20,7 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
+import { emitAdminEvent } from '../../lib/profileActivity';
 import type { Booking, QrVerificationRecord, UserProfile } from '../../types';
 import {
   buildBookingQrPayload,
@@ -282,6 +283,19 @@ export const PartnerQrScannerSheet: React.FC<{
       if (resultRec) {
         setVerifiedRecord(resultRec);
       }
+      void emitAdminEvent({
+        userId: partnerProfile.uid,
+        displayName: booking.partnerName,
+        photoURL: partnerProfile.photoURL,
+        photoThumb: partnerProfile.photoThumb,
+        eventType: 'booking_status',
+        title: 'Booking status updated.',
+        summary: `QR check-in verified by ${partnerProfile.displayName}; outing started with ${booking.customerName}.`,
+        changedFields: [booking.id, 'service_started'],
+        district: booking.district,
+        city: booking.city,
+        dedupRef: `${booking.id}_qr_started`,
+      });
       showToast('Booking QR verified! Outing started.', 'success');
     } catch (err) {
       const msg = sanitizeErrorMessage(err);

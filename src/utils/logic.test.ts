@@ -17,6 +17,14 @@ import {
   formatPlatformFeeLabel,
   validateBookingRequest,
   computePlatformFeeLedger,
+  HONEST_BROWSER_ALARM_NOTICE,
+  IOS_PUSH_SOUND_NOTICE,
+  SOS_ESCALATION_SECONDS,
+  SOS_PUSH_MAX_REPEATS,
+  SOS_PUSH_REPEAT_INTERVAL_MS,
+  getSosEscalationState,
+  buildSosPushPayloadSpec,
+  shouldRepeatSosPush,
 } from './logic';
 import { buildProfileActivityTitle, resolveAdminActivitySubPage } from '../lib/profileActivity';
 import { ALL_TN_DISTRICT_NAMES, getCitiesForDistrict } from '../constants/tamilNadu';
@@ -898,30 +906,46 @@ test('receiver VPA validation, merchant code, payment status labels, and PDF rec
   assert.equal(validateMerchantCode('12ab').ok, false);
   assert.equal(validateMerchantCode('0000').ok, false);
 
-  // Consumer handle raises P2P advisory unless verified_merchant, unsupported blocks payment
-  const consumer = validateReceiverVpaDetailed('person@okicici');
-  assert.equal(consumer.ok, true);
-  assert.equal(consumer.likelyConsumerP2p, true);
-  assert.ok(consumer.advisory);
+  // Under manual_upi (default), consumer VPA is allowed with manual workflow advisory;
+  // under merchant_upi_gateway, consumer VPA and missing MCC are strictly blocked.
+  const consumerManual = validateReceiverVpaDetailed('person@okicici');
+  assert.equal(consumerManual.ok, true);
+  assert.equal(consumerManual.likelyConsumerP2p, true);
+  assert.equal(consumerManual.paymentProvider, 'manual_upi');
+  assert.ok(consumerManual.advisory);
 
-  const verifiedConsumer = validateReceiverVpaDetailed('merchant@okicici', {
-    receiverVpaStatus: 'verified_merchant',
+  const consumerStrict = validateReceiverVpaDetailed('person@okicici', {
+    paymentProvider: 'merchant_upi_gateway',
     merchantCode: '7299',
   });
-  assert.equal(verifiedConsumer.ok, true);
-  assert.equal(verifiedConsumer.advisory, undefined);
+  assert.equal(consumerStrict.ok, false);
 
-  const unsupported = validateReceiverVpaDetailed('bad@okaxis', {
+  const missingMccStrict = validateReceiverVpaDetailed('merchant@okicici', {
+    receiverVpaStatus: 'verified_merchant',
+    paymentProvider: 'merchant_upi_gateway',
+  });
+  assert.equal(missingMccStrict.ok, false);
+
+  const verifiedMerchantStrict = validateReceiverVpaDetailed('merchant@okicici', {
+    receiverVpaStatus: 'verified_merchant',
+    merchantCode: '7299',
+    paymentProvider: 'merchant_upi_gateway',
+  });
+  assert.equal(verifiedMerchantStrict.ok, true);
+  assert.equal(verifiedMerchantStrict.advisory, undefined);
+
+  const unsupportedStrict = validateReceiverVpaDetailed('bad@okaxis', {
     receiverVpaStatus: 'unsupported',
     vpaLastError: 'Payment not supported from this receiver VPA.',
+    paymentProvider: 'merchant_upi_gateway',
   });
-  assert.equal(unsupported.ok, false);
+  assert.equal(unsupportedStrict.ok, false);
 
   // Payment status display works for both object and positional forms
   assert.equal(getPaymentStatusDisplay({ status: 'requested' }).code, 'PENDING_PAYMENT');
   assert.equal(getPaymentStatusDisplay({ status: 'requested' }).shortBadge, 'PENDING PAYMENT');
-  assert.equal(getPaymentStatusDisplay({ status: 'payment_pending_verification' }).shortBadge, 'PROOF SUBMITTED');
-  assert.equal(getPaymentStatusDisplay({ status: 'payment_pending_verification' }).label, 'Under Admin Review');
+  assert.equal(getPaymentStatusDisplay({ status: 'payment_pending_verification' }).shortBadge, 'PENDING');
+  assert.equal(getPaymentStatusDisplay({ status: 'payment_pending_verification' }).label, 'Pending Admin Verification');
   assert.equal(getPaymentStatusDisplay('approved', 'confirmed').code, 'PAYMENT_SUCCESSFUL');
   assert.equal(getPaymentStatusDisplay('approved', 'confirmed').shortBadge, 'PAID');
   assert.equal(getPaymentStatusDisplay('rejected', 'payment_failed').code, 'PAYMENT_FAILED');
@@ -1345,168 +1369,760 @@ test('admin activity titles and queue subpage resolution cover all operational e
   assert.equal(buildProfileActivityTitle('sos_submitted'), 'Emergency Help alert submitted.');
 });
 
+test('admin booking management: search by booking ID/name, status filters, counts, real-time diff & timeline', async () => {
+  const {
+    computeAdminBookingCounts,
+    filterAndSortAdminBookings,
+    detectAdminBookingChanges,
+    buildAdminBookingTimeline,
+  } = await import('./logic');
 
-test('configurable platform fees, validation, and fee ledger math', () => {
-  // Disabled platform fee sets fee to zero & gives 100% to partner
-  const disabled = computeBookingBreakdown(600, 2, {
-    platformFeeEnabled: false,
-    commissionPercent: 20,
-    fixedPlatformFee: 99,
-  });
-  assert.equal(disabled.amount, 1200);
-  assert.equal(disabled.platformFee, 0);
-  assert.equal(disabled.partnerEarning, 1200);
-  assert.equal(disabled.feeSummaryLabel, 'Platform fee (Disabled)');
-
-  // Combined % + fixed fee with bounds clamping
-  const combined = computeBookingBreakdown(500, 2, {
-    platformFeeEnabled: true,
-    commissionPercent: 10,
-    fixedPlatformFee: 45,
-  });
-  assert.equal(combined.amount, 1000);
-  assert.equal(combined.platformFee, 145);
-  assert.equal(combined.partnerEarning, 855);
-  assert.equal(combined.feeSummaryLabel, 'Platform fee (10% + ₹45)');
-
-  // Fixed-only fee and cap <= amount
-  const fixedCapped = computeBookingBreakdown(100, 0.5, {
-    platformFeeEnabled: true,
-    commissionPercent: 0,
-    fixedPlatformFee: 120,
-  });
-  assert.equal(fixedCapped.amount, 50);
-  assert.equal(fixedCapped.platformFee, 50);
-  assert.equal(fixedCapped.partnerEarning, 0);
-  assert.equal(formatPlatformFeeLabel({ platformFeeEnabled: true, commissionPercent: 0, fixedPlatformFee: 30 }), 'Platform fee (₹30 fixed)');
-
-  // Config normalization clamps out-of-range inputs
-  const clamped = normalizePlatformFeeConfig({ commissionPercent: 95, fixedPlatformFee: -10, platformFeeEnabled: true });
-  assert.equal(clamped.commissionPercent, 50);
-  assert.equal(clamped.fixedPlatformFee, 0);
-
-  // Booking validation accepts matching custom fee and rejects tampered pricing
-  const validReq = validateBookingRequest(
+  const sampleBookings = [
     {
-      customerId: 'cust_a',
-      partnerId: 'part_b',
-      meetingPlace: 'Phoenix Marketcity Chennai',
-      durationHours: 2,
-      hourlyRate: 500,
-      amount: 1000,
-      platformFee: 145,
-      partnerEarning: 855,
-      date: '2026-12-30',
-      startTime: '16:00',
-    },
-    { platformFeeEnabled: true, commissionPercent: 10, fixedPlatformFee: 45 }
-  );
-  assert.equal(validReq.ok, true);
-
-  const tamperedReq = validateBookingRequest(
-    {
-      customerId: 'cust_a',
-      partnerId: 'part_b',
-      meetingPlace: 'Phoenix Marketcity Chennai',
-      durationHours: 2,
-      hourlyRate: 500,
-      amount: 1000,
-      platformFee: 0,
-      partnerEarning: 1000,
-      date: '2026-12-30',
-      startTime: '16:00',
-    },
-    { platformFeeEnabled: true, commissionPercent: 10, fixedPlatformFee: 45 }
-  );
-  assert.equal(tamperedReq.ok, false);
-
-  // Booking-wise & partner-wise commission ledger aggregates accurately & skips cancelled/refunded
-  const ledger = computePlatformFeeLedger([
-    {
-      id: 'b1',
-      date: '2026-12-22',
+      id: 'bk_alpha_101',
+      customerId: 'c1',
+      customerName: 'Aarav Kumar',
+      partnerId: 'p1',
+      partnerName: 'Meera Iyer',
+      city: 'Chennai',
+      district: 'Chennai',
+      activity: 'coffee',
+      meetingPlace: 'Writer Cafe',
+      date: '2026-12-28',
       startTime: '17:00',
-      customerName: 'Aarav',
-      partnerId: 'p1',
-      partnerName: 'Meera',
       amount: 1000,
-      platformFee: 145,
-      partnerEarning: 855,
-      commissionPercentApplied: 10,
-      fixedFee: 45,
-      platformFeeEnabledApplied: true,
-      status: 'completed',
+      platformFee: 150,
+      partnerEarning: 850,
+      status: 'requested',
+      createdAt: 1000,
+      updatedAt: 1000,
     },
     {
-      id: 'b2',
-      date: '2026-12-21',
-      startTime: '15:00',
-      customerName: 'Diya',
-      partnerId: 'p1',
-      partnerName: 'Meera',
-      amount: 600,
-      platformFee: 0,
-      partnerEarning: 600,
-      platformFeeEnabledApplied: false,
-      status: 'confirmed',
-    },
-    {
-      id: 'b3',
-      date: '2026-12-20',
-      startTime: '12:00',
-      customerName: 'Vikram',
+      id: 'bk_beta_202',
+      customerId: 'c2',
+      customerName: 'Diya Sharma',
       partnerId: 'p2',
-      partnerName: 'Karthik',
+      partnerName: 'Karthik Raj',
+      city: 'Villupuram',
+      district: 'Villupuram',
+      activity: 'walks',
+      meetingPlace: 'Town Park',
+      date: '2026-12-29',
+      startTime: '18:00',
+      amount: 1200,
+      platformFee: 180,
+      partnerEarning: 1020,
+      status: 'payment_pending_verification',
+      createdAt: 3000,
+      updatedAt: 3500,
+    },
+    {
+      id: 'bk_gamma_303',
+      customerId: 'c3',
+      customerName: 'Vikram Menon',
+      partnerId: 'p1',
+      partnerName: 'Meera Iyer',
+      city: 'Madurai',
+      district: 'Madurai',
+      activity: 'movies',
+      meetingPlace: 'Milan Mall',
+      date: '2026-12-25',
+      startTime: '15:00',
       amount: 800,
       platformFee: 120,
       partnerEarning: 680,
       status: 'confirmed',
-      refunded: true, // excluded
+      createdAt: 2000,
+      updatedAt: 2500,
     },
     {
-      id: 'b4',
-      date: '2026-12-19',
-      startTime: '18:00',
+      id: 'bk_delta_404',
+      customerId: 'c4',
       customerName: 'Nisha',
       partnerId: 'p2',
-      partnerName: 'Karthik',
-      amount: 1200,
-      platformFee: 180,
-      partnerEarning: 1020,
-      status: 'confirmed',
+      partnerName: 'Karthik Raj',
+      city: 'Coimbatore',
+      district: 'Coimbatore',
+      activity: 'coffee',
+      meetingPlace: 'RS Puram',
+      date: '2026-12-20',
+      startTime: '11:00',
+      amount: 600,
+      platformFee: 90,
+      partnerEarning: 510,
+      status: 'completed',
+      createdAt: 500,
+      updatedAt: 1500,
     },
+    {
+      id: 'bk_epsilon_505',
+      customerId: 'c5',
+      customerName: 'Rohan',
+      partnerId: 'p3',
+      partnerName: 'Ananya',
+      city: 'Salem',
+      district: 'Salem',
+      activity: 'events',
+      meetingPlace: 'Mall Square',
+      date: '2026-12-21',
+      startTime: '19:00',
+      amount: 900,
+      platformFee: 135,
+      partnerEarning: 765,
+      status: 'cancelled',
+      createdAt: 4000,
+      updatedAt: 4100,
+    },
+  ];
+
+  const counts = computeAdminBookingCounts(sampleBookings);
+  assert.equal(counts.all, 5);
+  assert.equal(counts.pending, 2); // requested + payment_pending_verification
+  assert.equal(counts.needsApproval, 1);
+  assert.equal(counts.confirmed, 1);
+  assert.equal(counts.completed, 1);
+  assert.equal(counts.cancelled, 1);
+
+  // Filter pending returns newest updated/created first
+  const pending = filterAndSortAdminBookings(sampleBookings, 'pending', '');
+  assert.deepEqual(
+    pending.map((b) => b.id),
+    ['bk_beta_202', 'bk_alpha_101']
+  );
+
+  // Search by Booking ID
+  const byId = filterAndSortAdminBookings(sampleBookings, 'all', 'gamma_303');
+  assert.equal(byId.length, 1);
+  assert.equal(byId[0].customerName, 'Vikram Menon');
+
+  // Search by customer name
+  const byCustomer = filterAndSortAdminBookings(sampleBookings, 'all', 'diya');
+  assert.equal(byCustomer.length, 1);
+  assert.equal(byCustomer[0].id, 'bk_beta_202');
+
+  // Real-time change detection detects new bookings and status/trackerStage changes
+  const prevMap = new Map([
+    ['bk_alpha_101', { status: 'requested', trackerStage: 'requested' }],
+    ['bk_gamma_303', { status: 'payment_pending_verification', trackerStage: 'partner_accepted' }],
   ]);
+  const diff = detectAdminBookingChanges(prevMap, [
+    { ...sampleBookings[0], status: 'requested', trackerStage: 'requested' },
+    { ...sampleBookings[2], status: 'confirmed', trackerStage: 'confirmed' },
+    { ...sampleBookings[1] },
+  ]);
+  assert.equal(diff.added.length, 1);
+  assert.equal(diff.added[0].id, 'bk_beta_202');
+  assert.equal(diff.statusChanged.length, 1);
+  assert.equal(diff.statusChanged[0].booking.id, 'bk_gamma_303');
+  assert.equal(diff.statusChanged[0].previousStatus, 'payment_pending_verification');
 
-  assert.equal(ledger.paidBookingsCount, 3);
-  assert.equal(ledger.totalGrossVolume, 2800);
-  assert.equal(ledger.totalPlatformEarnings, 325);
-  assert.equal(ledger.totalPartnerPayouts, 2475);
-  assert.equal(ledger.bookingLedger.length, 3);
-  assert.equal(ledger.bookingLedger[1].feeLabel, 'No fee');
-  assert.equal(ledger.partnerCommissions.length, 2);
-  assert.equal(ledger.partnerCommissions[0].partnerId, 'p2');
-  assert.equal(ledger.partnerCommissions[0].commissionTotal, 180);
-  assert.equal(ledger.partnerCommissions[1].partnerId, 'p1');
-  assert.equal(ledger.partnerCommissions[1].bookingsCount, 2);
-  assert.equal(ledger.partnerCommissions[1].netEarningsTotal, 1455);
+  // Timeline merges milestones, messages, and admin activity sorted newest first
+  const timeline = buildAdminBookingTimeline({
+    booking: {
+      ...sampleBookings[3],
+      paidAt: 700,
+      onTheWayAt: 900,
+      serviceStartedAt: 1000,
+      qrVerifiedAt: 1000,
+      completedAt: 1500,
+    },
+    messages: [
+      {
+        id: 'm1',
+        senderName: 'VeloPal',
+        text: 'Payment confirmed! Thank you — your transaction is verified.',
+        isSystem: true,
+        systemKey: 'payment_confirmed',
+        createdAt: 710,
+      },
+      {
+        id: 'm2',
+        senderName: 'Nisha',
+        text: 'See you near the entrance',
+        isSystem: false,
+        createdAt: 800,
+      },
+    ],
+    activityEvents: [
+      {
+        id: 'e1',
+        displayName: 'Karthik Raj',
+        eventType: 'booking_status',
+        title: 'Booking status updated.',
+        summary: 'Karthik Raj accepted outing with Nisha.',
+        changedFields: ['bk_delta_404', 'accepted'],
+        createdAt: 600,
+      },
+    ],
+  });
+
+  // Non-system chat message is excluded; milestones + system + activity merged newest first
+  assert.equal(timeline[0].id, 'milestone_completed');
+  assert.equal(timeline.some((t) => t.id === 'msg_m2'), false);
+  assert.equal(timeline.some((t) => t.id === 'act_e1'), true);
 });
 
-test('admin activity titles and queue subpage resolution cover all operational events', () => {
-  assert.equal(resolveAdminActivitySubPage('partner_application'), 'admin_verifications');
-  assert.equal(resolveAdminActivitySubPage('partner_profile_edited'), 'admin_users');
-  assert.equal(resolveAdminActivitySubPage('booking_cancelled'), 'admin_bookings');
-  assert.equal(resolveAdminActivitySubPage('payment_verified'), 'admin_payments');
-  assert.equal(resolveAdminActivitySubPage('payout_requested'), 'admin_payouts');
-  assert.equal(resolveAdminActivitySubPage('refund_requested'), 'admin_refunds');
-  assert.equal(resolveAdminActivitySubPage('support_created'), 'admin_support');
-  assert.equal(resolveAdminActivitySubPage('sos_submitted'), 'admin_sos_reports');
+test('community posts validation, filtering, city unread dot, and floating SOS safety bounds', async () => {
+  const {
+    validateCommunityPostInput,
+    filterCommunityPosts,
+    hasUnreadCityPosts,
+    isLiveOrActiveBookingSosEnlarged,
+    computeFloatingSosPlacement,
+    sosRectsOverlap,
+    auditFloatingSosCoverage,
+  } = await import('./logic');
 
-  assert.equal(buildProfileActivityTitle('partner_profile_edited'), 'Partner edited profile or listing.');
-  assert.equal(buildProfileActivityTitle('payment_verified'), 'Payment verified & booking confirmed.');
-  assert.equal(buildProfileActivityTitle('sos_submitted'), 'Emergency Help alert submitted.');
+  // Post validation masks phone numbers and blocks non-platonic / short text
+  const valid = validateCommunityPostInput({
+    title: 'Coffee walk at Anna Nagar',
+    body: 'Looking for a coffee buddy around Tower Park at 9876543210 this Saturday.',
+    category: 'looking_for_pal',
+    district: 'Chennai',
+    city: 'Anna Nagar',
+  });
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    assert.ok(valid.data.body.includes('[number hidden]'));
+    assert.equal(valid.data.city, 'Anna Nagar');
+  }
+
+  assert.equal(
+    validateCommunityPostInput({ title: 'Hi', body: 'Valid body text here' }).ok,
+    false
+  );
+  assert.equal(
+    validateCommunityPostInput({
+      title: 'Weekend plan',
+      body: 'Come to my private flat tonight',
+    }).ok,
+    false
+  );
+
+  // Filtering across All, My city, Looking for a pal, Free this weekend, My posts, and blocked/removed exclusion
+  const posts = [
+    {
+      id: 'p1',
+      authorId: 'u2',
+      authorName: 'Divya',
+      district: 'Chennai',
+      city: 'Anna Nagar',
+      category: 'looking_for_pal' as const,
+      title: 'Morning coffee',
+      body: 'Filter coffee in Anna Nagar!',
+      commentCount: 2,
+      createdAtMs: 5000,
+      updatedAtMs: 5000,
+    },
+    {
+      id: 'p2',
+      authorId: 'u3',
+      authorName: 'Karthik',
+      district: 'Madurai',
+      city: 'Madurai',
+      category: 'free_weekend' as const,
+      title: 'Museum weekend',
+      body: 'Free this weekend for museum walk.',
+      commentCount: 0,
+      createdAtMs: 7000,
+      updatedAtMs: 7000,
+    },
+    {
+      id: 'p3',
+      authorId: 'u1',
+      authorName: 'Arjun',
+      district: 'Chennai',
+      city: 'Adyar',
+      category: 'free_weekend' as const,
+      title: 'Bookstore hangout',
+      body: 'My own post in Adyar.',
+      commentCount: 1,
+      createdAtMs: 9000,
+      updatedAtMs: 9000,
+    },
+    {
+      id: 'p4',
+      authorId: 'u_blocked',
+      authorName: 'Spammer',
+      district: 'Chennai',
+      city: 'Anna Nagar',
+      category: 'looking_for_pal' as const,
+      title: 'Blocked post',
+      body: 'Should be hidden by blocklist.',
+      commentCount: 0,
+      createdAtMs: 11000,
+      updatedAtMs: 11000,
+    },
+    {
+      id: 'p5',
+      authorId: 'u4',
+      authorName: 'Removed Author',
+      district: 'Chennai',
+      city: 'Anna Nagar',
+      category: 'general' as const,
+      title: 'Removed by Admin',
+      body: 'Should be hidden.',
+      commentCount: 0,
+      removedByAdmin: true,
+      createdAtMs: 12000,
+      updatedAtMs: 12000,
+    },
+  ];
+
+  const visibleAll = filterCommunityPosts({
+    posts,
+    filter: 'all',
+    currentUid: 'u1',
+    userCity: 'Anna Nagar',
+    userDistrict: 'Chennai',
+    blockedAuthorIds: ['u_blocked'],
+  });
+  assert.deepEqual(
+    visibleAll.map((p) => p.id),
+    ['p3', 'p2', 'p1']
+  );
+
+  const myCity = filterCommunityPosts({
+    posts,
+    filter: 'my_city',
+    currentUid: 'u1',
+    userCity: 'Anna Nagar',
+    userDistrict: 'Chennai',
+    blockedAuthorIds: ['u_blocked'],
+  });
+  assert.deepEqual(
+    myCity.map((p) => p.id),
+    ['p1']
+  );
+
+  assert.deepEqual(
+    filterCommunityPosts({ posts, filter: 'free_weekend', currentUid: 'u1' }).map((p) => p.id),
+    ['p3', 'p2']
+  );
+  assert.deepEqual(
+    filterCommunityPosts({ posts, filter: 'my_posts', currentUid: 'u1' }).map((p) => p.id),
+    ['p3']
+  );
+
+  // Unread city post dot ignores own posts, blocked users, and older timestamps
+  assert.equal(
+    hasUnreadCityPosts({
+      posts,
+      currentUid: 'u1',
+      userCity: 'Anna Nagar',
+      userDistrict: 'Chennai',
+      lastVisitedMs: 4000,
+      blockedAuthorIds: ['u_blocked'],
+    }),
+    true
+  );
+  assert.equal(
+    hasUnreadCityPosts({
+      posts,
+      currentUid: 'u1',
+      userCity: 'Anna Nagar',
+      userDistrict: 'Chennai',
+      lastVisitedMs: 6000,
+      blockedAuthorIds: ['u_blocked'],
+    }),
+    false
+  );
+
+  // Enlarged SOS when live tracking or active confirmed booking
+  assert.equal(isLiveOrActiveBookingSosEnlarged({ subPage: 'live_tracking', activeBookings: [] }), true);
+  assert.equal(
+    isLiveOrActiveBookingSosEnlarged({ subPage: null, activeBookings: [{ status: 'confirmed' }] }),
+    true
+  );
+  assert.equal(
+    isLiveOrActiveBookingSosEnlarged({ subPage: 'posts', activeBookings: [{ status: 'requested' }] }),
+    false
+  );
+
+  // Unified Floating SOS placement aligns horizontally with Profile tab, 12px above tab bar, and lifts for sticky bars & keyboard
+  for (const vw of [320, 360, 412]) {
+    const p = computeFloatingSosPlacement({
+      viewportWidth: vw,
+      viewportHeight: 800,
+      enlarged: false,
+      savedOffsetY: 0,
+      safeAreaBottom: 16,
+    });
+    const navWidth = Math.min(vw - 24, 448);
+    const expectedProfileCenter = vw - ((vw - navWidth) / 2 + 6 + (navWidth - 12) / 10);
+    const sosCenterFromRight = p.rightPx + p.buttonSize / 2;
+    const expectedFromRight = vw - expectedProfileCenter;
+    assert.ok(Math.abs(sosCenterFromRight - expectedFromRight) <= 1.5, `SOS center aligned with Profile tab at ${vw}px`);
+    assert.ok(p.rightPx >= 8 && p.rightPx + p.buttonSize <= vw - 8);
+    // Tab bar top = 800 - 72 - 16 = 712; SOS bottom = resolvedTop + 56 = 712 - 12 = 700
+    assert.equal(p.resolvedTop + p.buttonSize, 700);
+  }
+
+  // Lifts automatically 12px above sticky bottom bars and open keyboards
+  const withStickyBar = computeFloatingSosPlacement({
+    viewportWidth: 360,
+    viewportHeight: 800,
+    avoidBarTopPx: 620,
+    savedOffsetY: 0,
+  });
+  assert.equal(withStickyBar.resolvedTop + withStickyBar.buttonSize, 608);
+
+  const withKeyboard = computeFloatingSosPlacement({
+    viewportWidth: 360,
+    viewportHeight: 800,
+    keyboardInset: 280,
+    savedOffsetY: 0,
+  });
+  assert.equal(withKeyboard.resolvedTop + withKeyboard.buttonSize, 508);
+
+  // Dragging upward remembers negative offset across all pages; downward cannot go past anchorTop
+  const draggedUp = computeFloatingSosPlacement({
+    viewportWidth: 412,
+    viewportHeight: 800,
+    savedOffsetY: -120,
+  });
+  assert.equal(draggedUp.offsetY, -120);
+  assert.equal(draggedUp.resolvedTop, draggedUp.anchorTop - 120);
+
+  const clampedDown = computeFloatingSosPlacement({
+    viewportWidth: 412,
+    viewportHeight: 800,
+    savedOffsetY: 90,
+  });
+  assert.equal(clampedDown.offsetY, 0);
+
+  // Overlap detector catches intersecting boxes and ignores touching edges
+  assert.equal(
+    sosRectsOverlap({ left: 100, top: 100, right: 156, bottom: 156 }, { left: 120, top: 120, right: 200, bottom: 200 }),
+    true
+  );
+  assert.equal(
+    sosRectsOverlap({ left: 100, top: 100, right: 156, bottom: 156 }, { left: 100, top: 168, right: 156, bottom: 228 }),
+    false
+  );
+
+  // Self-check coverage audit checks required Home & ActiveBooking coverage and fails on violation
+  assert.equal(
+    auditFloatingSosCoverage(['Home', 'ActiveBooking'], false).ok,
+    true
+  );
+  assert.equal(
+    auditFloatingSosCoverage(['Home', 'ActiveBooking'], true).ok,
+    false
+  );
+  assert.deepEqual(auditFloatingSosCoverage(['Home']).missing, [
+    'ActiveBooking',
+  ]);
 });
 
+test('SOS escalation accelerates siren at 60s, warns user, and stops when acknowledged/resolved', () => {
+  const createdMs = 1_700_000_000_000;
+  const early = getSosEscalationState(
+    { status: 'active', createdAtMs: createdMs },
+    createdMs + 30_000
+  );
+  assert.equal(early.elapsedSeconds, 30);
+  assert.equal(early.isUnacknowledged, true);
+  assert.equal(early.isEscalated60s, false);
+  assert.equal(early.sirenCadence, 'normal');
+  assert.equal(early.userBannerText, null);
 
+  const late = getSosEscalationState(
+    { status: 'active', createdAtMs: createdMs },
+    createdMs + SOS_ESCALATION_SECONDS * 1000
+  );
+  assert.equal(late.elapsedSeconds, 60);
+  assert.equal(late.isUnacknowledged, true);
+  assert.equal(late.isEscalated60s, true);
+  assert.equal(late.sirenCadence, 'escalated');
+  assert.ok(late.userBannerText?.includes('No admin has responded'));
 
+  const seen = getSosEscalationState(
+    { status: 'seen', createdAtMs: createdMs },
+    createdMs + 120_000
+  );
+  assert.equal(seen.isUnacknowledged, false);
+  assert.equal(seen.sirenCadence, 'stopped');
 
+  const resolved = getSosEscalationState(
+    { status: 'resolved', createdAtMs: createdMs },
+    createdMs + 120_000
+  );
+  assert.equal(resolved.sirenCadence, 'stopped');
+});
 
+test('SOS high-priority push spec and 20s x 30 repeat policy stop cleanly on acknowledge or cap', () => {
+  const spec = buildSosPushPayloadSpec({
+    alertId: 'sos_abc_123',
+    userName: 'Priya',
+    city: 'Chennai',
+    role: 'customer',
+    attempt: 3,
+  });
+  assert.equal(spec.title, 'SOS EMERGENCY');
+  assert.equal(spec.tag, 'vp-sos-sos_abc_123');
+  assert.equal(spec.renotify, true);
+  assert.equal(spec.requireInteraction, true);
+  assert.equal(spec.targetScreen, 'admin_sos_reports');
+  assert.equal(spec.url, '/?notif=admin_sos_reports&alertId=sos_abc_123');
+  assert.ok(spec.body.includes('Priya') && spec.body.includes('Chennai') && spec.body.includes('#3'));
+
+  const now = 1_700_000_100_000;
+  assert.equal(
+    shouldRepeatSosPush({ status: 'active', attemptCount: 1, lastPushAtMs: now - 10_000, nowMs: now }),
+    false
+  );
+  assert.equal(
+    shouldRepeatSosPush({
+      status: 'active',
+      attemptCount: 1,
+      lastPushAtMs: now - SOS_PUSH_REPEAT_INTERVAL_MS,
+      nowMs: now,
+    }),
+    true
+  );
+  assert.equal(
+    shouldRepeatSosPush({
+      status: 'active',
+      attemptCount: SOS_PUSH_MAX_REPEATS,
+      lastPushAtMs: now - SOS_PUSH_REPEAT_INTERVAL_MS,
+      nowMs: now,
+    }),
+    false
+  );
+  assert.equal(
+    shouldRepeatSosPush({
+      status: 'seen',
+      attemptCount: 2,
+      lastPushAtMs: now - 60_000,
+      nowMs: now,
+    }),
+    false
+  );
+
+  assert.equal(
+    HONEST_BROWSER_ALARM_NOTICE,
+    'Browsers cannot play a looping alarm when the app is fully closed. For guaranteed alerts keep Alarm mode on, or use the future native app.'
+  );
+  assert.ok(IOS_PUSH_SOUND_NOTICE.includes('Add to Home Screen'));
+});
+
+test('strict floating SOS visibility shows only on Home & active/confirmed bookings and hides on partner/booking/payment/confirmation popups', async () => {
+  const { shouldShowFloatingSos, hasRelevantActiveOrConfirmedBooking } = await import('./logic');
+
+  assert.equal(hasRelevantActiveOrConfirmedBooking([]), false);
+  assert.equal(hasRelevantActiveOrConfirmedBooking([{ status: 'requested' }]), false);
+  assert.equal(hasRelevantActiveOrConfirmedBooking([{ status: 'confirmed' }]), true);
+  assert.equal(hasRelevantActiveOrConfirmedBooking([{ status: 'pending', trackerStage: 'on_the_way' }]), true);
+
+  // Visible on Home with no modals
+  assert.equal(
+    shouldShowFloatingSos({ activeTab: 'home', subPage: null, modalKind: 'none', activeBookings: [] }),
+    true
+  );
+
+  // Hidden on Partner profile, partner details, booking form, payment screen, booking confirmation, other modals
+  for (const modalKind of [
+    'partner_profile',
+    'partner_details',
+    'booking_form',
+    'payment',
+    'confirmation',
+    'other_modal',
+  ] as const) {
+    assert.equal(
+      shouldShowFloatingSos({ activeTab: 'home', subPage: null, modalKind, activeBookings: [{ status: 'confirmed' }] }),
+      false
+    );
+  }
+
+  // Hidden on Search (partner selection), Profile, Admin, Posts, etc.
+  assert.equal(shouldShowFloatingSos({ activeTab: 'search', subPage: null, modalKind: 'none' }), false);
+  assert.equal(shouldShowFloatingSos({ activeTab: 'profile', subPage: null, modalKind: 'none' }), false);
+  assert.equal(shouldShowFloatingSos({ activeTab: 'home', subPage: 'posts', modalKind: 'none' }), false);
+  assert.equal(shouldShowFloatingSos({ activeTab: 'home', subPage: 'admin_bookings', modalKind: 'none' }), false);
+
+  // Shown during active / confirmed bookings (live_tracking or Bookings/Chat with confirmed booking)
+  assert.equal(shouldShowFloatingSos({ activeTab: 'bookings', subPage: 'live_tracking', modalKind: 'none' }), true);
+  assert.equal(
+    shouldShowFloatingSos({ activeTab: 'bookings', subPage: null, modalKind: 'none', activeBookings: [] }),
+    false
+  );
+  assert.equal(
+    shouldShowFloatingSos({
+      activeTab: 'bookings',
+      subPage: null,
+      modalKind: 'none',
+      activeBookings: [{ status: 'confirmed' }],
+    }),
+    true
+  );
+  assert.equal(
+    shouldShowFloatingSos({
+      activeTab: 'bookings',
+      subPage: null,
+      modalKind: 'payment',
+      activeBookings: [{ status: 'confirmed' }],
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowFloatingSos({
+      hasActiveSosOverlay: true,
+      activeTab: 'home',
+      subPage: null,
+      modalKind: 'none',
+    }),
+    false
+  );
+});
+
+test('manual UPI workflow removes mandatory merchant VPA requirement while preserving strict merchant provider enforcement', async () => {
+  const { getPaymentProviderConfig, validateReceiverVpaDetailed } = await import('./logic');
+  const { buildValidatedUpiLink } = await import('../lib/upi');
+
+  const manualCfg = getPaymentProviderConfig('manual_upi');
+  assert.equal(manualCfg.supportsManualUpi, true);
+  assert.equal(manualCfg.requiresMerchantUpi, false);
+
+  const strictCfg = getPaymentProviderConfig('merchant_upi_gateway');
+  assert.equal(strictCfg.supportsManualUpi, false);
+  assert.equal(strictCfg.requiresMerchantUpi, true);
+  assert.equal(strictCfg.requiresMerchantCode, true);
+
+  // Manual provider builds links with Admin-configured consumer VPA without requiring MCC
+  const manualLink = buildValidatedUpiLink({
+    upiId: 'admin.pay@okaxis',
+    payeeName: 'VeloPal Support',
+    amount: 600,
+    note: 'Booking 99',
+    reference: 'vp_99',
+    paymentProvider: 'manual_upi',
+  });
+  assert.equal(manualLink.ok, true);
+  assert.ok(manualLink.link?.includes('pa=admin.pay%40okaxis'));
+
+  // Never invents a UPI ID when unconfigured
+  const emptyLink = buildValidatedUpiLink({
+    upiId: '',
+    payeeName: 'VeloPal',
+    amount: 600,
+    note: 'Booking 99',
+    paymentProvider: 'manual_upi',
+  });
+  assert.equal(emptyLink.ok, false);
+
+  // Never bypasses strict provider restrictions when merchant_upi_gateway is chosen
+  const bypassed = buildValidatedUpiLink({
+    upiId: 'admin.pay@okaxis',
+    payeeName: 'VeloPal Support',
+    amount: 600,
+    note: 'Booking 99',
+    paymentProvider: 'merchant_upi_gateway',
+  });
+  assert.equal(bypassed.ok, false);
+  assert.equal(
+    validateReceiverVpaDetailed('admin.pay@okaxis', {
+      paymentProvider: 'merchant_upi_gateway',
+    }).ok,
+    false
+  );
+});
+
+test('partner profile and booking open full screen with 100dvh, keyboard safety, and hidden floating SOS', async () => {
+  const {
+    getPartnerBookingPresentation,
+    computeVisualViewportFrame,
+    shouldShowFloatingSos,
+  } = await import('./logic');
+
+  for (const step of ['profile', 'book', 'confirm', 'pay'] as const) {
+    const pres = getPartnerBookingPresentation(step, 'Ananya S', 'Chennai · ₹700/hr');
+    assert.equal(pres.mode, 'fullscreen');
+    assert.equal(pres.showFloatingSos, false);
+    assert.equal(pres.showBottomNav, false);
+    assert.ok(pres.backLabel.length > 0);
+    assert.ok(pres.closeLabel.length > 0);
+    assert.equal(
+      shouldShowFloatingSos({
+        activeTab: 'home',
+        subPage: null,
+        modalKind: pres.overlayKind,
+        activeBookings: [{ status: 'confirmed' }],
+      }),
+      false
+    );
+  }
+
+  // Normal portrait & desktop viewports use CSS 100dvh
+  const normalMobile = computeVisualViewportFrame({
+    windowHeight: 844,
+    visualHeight: 844,
+    visualOffsetTop: 0,
+  });
+  assert.equal(normalMobile.useDynamicViewportHeight, true);
+  assert.equal(normalMobile.keyboardOpen, false);
+  assert.equal(normalMobile.heightPx, null);
+
+  // Small URL-bar chrome shift (<= 90px) keeps 100dvh
+  const urlBarShift = computeVisualViewportFrame({
+    windowHeight: 800,
+    visualHeight: 740,
+    visualOffsetTop: 0,
+  });
+  assert.equal(urlBarShift.useDynamicViewportHeight, true);
+  assert.equal(urlBarShift.keyboardOpen, false);
+
+  // Mobile keyboard open shrinks frame cleanly to visualViewport height so sticky CTA & inputs remain visible
+  const kbOpen = computeVisualViewportFrame({
+    windowHeight: 844,
+    visualHeight: 512,
+    visualOffsetTop: 0,
+  });
+  assert.equal(kbOpen.keyboardOpen, true);
+  assert.equal(kbOpen.heightPx, 512);
+  assert.equal(kbOpen.topPx, 0);
+});
+
+test('customer long-press booking soft-delete blocks active bookings and preserves financial records', async () => {
+  const { canCustomerArchiveBooking, isBookingVisibleInCustomerList } = await import('./logic');
+
+  // Cancelled, completed, declined, and failed bookings owned by the customer can be removed from My Bookings
+  for (const status of ['cancelled', 'completed', 'partner_declined', 'payment_failed'] as const) {
+    const res = canCustomerArchiveBooking({ customerId: 'cust_1', status }, 'cust_1', 'approved');
+    assert.equal(res.eligible, true, `status ${status} should be eligible`);
+    assert.equal(res.needsCancellation, false);
+  }
+
+  // Active / pending / confirmed bookings must be blocked and prompt cancellation first
+  for (const status of ['requested', 'payment_pending_verification', 'confirmed'] as const) {
+    const res = canCustomerArchiveBooking({ customerId: 'cust_1', status }, 'cust_1');
+    assert.equal(res.eligible, false, `active status ${status} must be blocked`);
+    assert.equal(res.needsCancellation, true);
+  }
+
+  // Disputed bookings and pending payment verification are locked even if status changed unexpectedly
+  assert.equal(
+    canCustomerArchiveBooking({ customerId: 'cust_1', status: 'disputed' }, 'cust_1').eligible,
+    false
+  );
+  assert.equal(
+    canCustomerArchiveBooking({ customerId: 'cust_1', status: 'cancelled' }, 'cust_1', 'pending_verification').eligible,
+    false
+  );
+
+  // Non-owners and already archived bookings are rejected
+  assert.equal(
+    canCustomerArchiveBooking({ customerId: 'cust_1', status: 'completed' }, 'other_uid').eligible,
+    false
+  );
+  assert.equal(
+    canCustomerArchiveBooking({ customerId: 'cust_1', status: 'completed', customerArchived: true }, 'cust_1').eligible,
+    false
+  );
+
+  // Visibility filter hides soft-deleted bookings from customer list only
+  assert.equal(isBookingVisibleInCustomerList({ customerArchived: undefined }), true);
+  assert.equal(isBookingVisibleInCustomerList({ customerArchived: false }), true);
+  assert.equal(isBookingVisibleInCustomerList({ customerArchived: true }), false);
+});

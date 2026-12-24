@@ -26,8 +26,12 @@ async function createServer() {
     try {
       const vpa = String(req.body?.vpa || '').trim().toLowerCase();
       const merchantCode = String(req.body?.merchantCode || '').trim();
+      const paymentProvider =
+        req.body?.paymentProvider === 'merchant_upi_gateway'
+          ? 'merchant_upi_gateway'
+          : 'manual_upi';
 
-      const local = validateReceiverVpaDetailed(vpa, { merchantCode });
+      const local = validateReceiverVpaDetailed(vpa, { merchantCode, paymentProvider });
       if (!local.ok) {
         res.status(400).json({
           ok: false,
@@ -44,7 +48,7 @@ async function createServer() {
         status: local.likelyConsumerP2p ? 'format_valid_unverified' : 'verified_merchant',
         message:
           local.advisory ||
-          'VPA format is valid. Save Settings and verify with a live UPI payment before confirming bookings.',
+          'UPI ID validated. Customers can pay manually and upload UTR + proof for Admin verification.',
       });
     } catch {
       res.status(500).json({

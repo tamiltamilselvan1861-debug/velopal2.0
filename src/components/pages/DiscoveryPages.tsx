@@ -22,7 +22,6 @@ import {
   CheckCircle,
   XCircle,
   SpinnerGap,
-  ArrowSquareOut,
 } from '@phosphor-icons/react';
 import {
   collection,
@@ -48,15 +47,9 @@ import {
   validateProofFile,
 } from '../../lib/storageFallback';
 import {
-  buildValidatedUpiLink,
   clearPendingUpiSession,
-  detectUpiEnvironment,
   generateUpiQrDataUrl,
-  observeUpiAppLaunch,
-  openUpiDeepLink,
-  type UpiLaunchOutcome,
 } from '../../lib/upi';
-import { UpiAppPicker } from '../payments/UpiAppPicker';
 import {
   ACTIVITIES,
   BOOKING_RATE_LIMIT_PER_HOUR,
@@ -77,6 +70,7 @@ import {
   formatINR,
   formatSlotLabel,
   getLocalDateString,
+  getPartnerBookingPresentation,
   hasSlotOverlap,
   isAccountOldEnough,
   isTerminalBookingStatus,
@@ -86,11 +80,13 @@ import {
   validateBookingRequest,
   validateMerchantUpiId,
   type BusySlotLike,
+  type FloatingSosOverlayKind,
   type PartnerMatchResult,
 } from '../../utils/logic';
 import {
   BottomSheet,
   EmptyState,
+  FullScreenPage,
   GlassPanel,
   GlassSkeleton,
   TickerStrip,
@@ -122,6 +118,7 @@ interface DiscoveryProps {
   showToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   reduceEffects: boolean;
   onGoToBookings: () => void;
+  onModalVisibilityChange?: (kind: FloatingSosOverlayKind) => void;
 }
 
 export const useApprovedPartners = (district: string, city: string) => {
@@ -250,7 +247,6 @@ export const PartnerCard: React.FC<{
   return (
     <motion.button
       type="button"
-      layoutId={`partner-card-${partner.uid}`}
       whileHover={reduceEffects ? undefined : { y: -4, rotateX: 2, rotateY: -2 }}
       whileTap={{ scale: 0.96 }}
       onClick={() => onSelect(partner)}
@@ -341,8 +337,9 @@ export const PartnerProfileBookingSheet: React.FC<{
   settings: AppSettings;
   showToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   onGoToBookings: () => void;
-}> = ({ partner, onClose, userProfile, settings, showToast, onGoToBookings }) => {
-  const [step, setStep] = useState<'profile' | 'book' | 'pay'>('profile');
+  onStepOverlayKindChange?: (kind: FloatingSosOverlayKind) => void;
+}> = ({ partner, onClose, userProfile, settings, showToast, onGoToBookings, onStepOverlayKindChange }) => {
+  const [step, setStep] = useState<'profile' | 'book' | 'confirm' | 'pay'>('profile');
   const [activity, setActivity] = useState<ActivityId>('coffee');
   const [date, setDate] = useState(() => {
     const d = new Date(Date.now() + 24 * 60 * 60 * 1000);
@@ -360,27 +357,36 @@ export const PartnerProfileBookingSheet: React.FC<{
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [upiError, setUpiError] = useState('');
   const [upiAdvisory, setUpiAdvisory] = useState('');
-  const [upiLink, setUpiLink] = useState('');
   const [utr, setUtr] = useState('');
   const [screenshotFile, setScreenshotFile] = useState<File | null>(null);
   const [payState, setPayState] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
-  const [upiOutcome, setUpiOutcome] = useState<UpiLaunchOutcome>('idle');
-  const [upiAppLabel, setUpiAppLabel] = useState('UPI app');
+  const [proofSubmitted, setProofSubmitted] = useState(false);
   const [partnerReviews, setPartnerReviews] = useState<Review[]>([]);
   const [reviewsLoading, setReviewsLoading] = useState(false);
   const utrInputRef = useRef<HTMLInputElement | null>(null);
-  const upiCleanupRef = useRef<(() => void) | null>(null);
+  const sheetBodyRef = useRef<HTMLDivElement | null>(null);
   const reducedMotion = useReducedEffects();
   const isOsReduced =
     typeof window !== 'undefined' &&
     Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
 
   useEffect(() => {
-    return () => {
-      upiCleanupRef.current?.();
-      upiCleanupRef.current = null;
-    };
-  }, []);
+    if (!onStepOverlayKindChange) return;
+    if (!partner) {
+      onStepOverlayKindChange('none');
+      return;
+    }
+    if (step === 'profile') onStepOverlayKindChange('partner_profile');
+    else if (step === 'book') onStepOverlayKindChange('booking_form');
+    else if (step === 'confirm') onStepOverlayKindChange('confirmation');
+    else onStepOverlayKindChange('payment');
+  }, [partner, step, onStepOverlayKindChange]);
+
+  useEffect(() => {
+    if (sheetBodyRef.current) {
+      sheetBodyRef.current.scrollTop = 0;
+    }
+  }, [step, partner?.uid]);
 
   useEffect(() => {
     if (partner) {
@@ -390,14 +396,12 @@ export const PartnerProfileBookingSheet: React.FC<{
       setQrDataUrl('');
       setUpiError('');
       setUpiAdvisory('');
-      setUpiLink('');
       setUtr('');
       setScreenshotFile(null);
       setBookingState('idle');
       setBookingError('');
       setPayState('idle');
-      setUpiOutcome('idle');
-      setUpiAppLabel('UPI app');
+      setProofSubmitted(false);
       setBusySlots([]);
     }
   }, [partner]);
@@ -499,6 +503,7 @@ export const PartnerProfileBookingSheet: React.FC<{
       note: `VeloPal ${createdBooking.id}`,
       reference: createdBooking.id,
       merchantCode: settings.merchantCode,
+      paymentProvider: settings.paymentProvider || 'manual_upi',
       receiverVpaStatus: settings.receiverVpaStatus,
       vpaLastError: settings.vpaLastError,
     }).then((res) => {
@@ -506,10 +511,8 @@ export const PartnerProfileBookingSheet: React.FC<{
       if (res.ok && res.link) {
         setUpiError('');
         setUpiAdvisory(res.advisory || '');
-        setUpiLink(res.link);
         setQrDataUrl(res.qrDataUrl || '');
       } else {
-        setUpiLink('');
         setQrDataUrl('');
         setUpiAdvisory('');
         setUpiError(res.error || 'Receiver UPI VPA is unavailable.');
@@ -524,6 +527,7 @@ export const PartnerProfileBookingSheet: React.FC<{
     settings.upiId,
     settings.payeeName,
     settings.merchantCode,
+    settings.paymentProvider,
     settings.receiverVpaStatus,
     settings.vpaLastError,
   ]);
@@ -726,9 +730,6 @@ export const PartnerProfileBookingSheet: React.FC<{
           fixedFee: liveBreakdown.fixedPlatformFee,
           commissionPercentApplied: liveBreakdown.commissionPercent,
           platformFeeEnabledApplied: liveBreakdown.platformFeeEnabled,
-          fixedFee: liveBreakdown.fixedPlatformFee,
-          commissionPercentApplied: liveBreakdown.commissionPercent,
-          platformFeeEnabledApplied: liveBreakdown.platformFeeEnabled,
           status: 'requested',
           partnerDecision: 'pending',
           trackerStage: 'requested',
@@ -808,11 +809,11 @@ export const PartnerProfileBookingSheet: React.FC<{
 
       setCreatedBooking(newBooking);
       setBookingState('success');
-      showToast(`Request sent to ${livePartner.displayName}`, 'success');
+      showToast('Booking request created! Scan the UPI QR code and submit payment proof.', 'success');
       setTimeout(() => {
-        setStep('pay');
+        setStep('confirm');
         setBookingState('idle');
-      }, 1050);
+      }, 950);
     } catch (err) {
       const msg = sanitizeErrorMessage(err);
       setBookingError(msg);
@@ -822,59 +823,12 @@ export const PartnerProfileBookingSheet: React.FC<{
     }
   };
 
-  const handleOpenUpiApp = () => {
-    if (!createdBooking) return;
-    const built = buildValidatedUpiLink({
-      upiId: settings.upiId,
-      payeeName: settings.payeeName || 'VeloPal',
-      amount: createdBooking.amount,
-      note: `VeloPal ${createdBooking.id}`,
-      reference: createdBooking.id,
-      merchantCode: settings.merchantCode,
-      receiverVpaStatus: settings.receiverVpaStatus,
-      vpaLastError: settings.vpaLastError,
-    });
-    if (!built.ok || !built.link) {
-      setUpiError(built.error || 'Receiver UPI VPA is not configured or unsupported.');
-      showToast(built.error || 'Receiver UPI VPA is not configured or unsupported.', 'error');
-      return;
-    }
-    const env = detectUpiEnvironment();
-    upiCleanupRef.current?.();
-    upiCleanupRef.current = null;
-
-    if (!env.supportsAppLaunch) {
-      setUpiOutcome('unsupported_device');
-      setUpiAppLabel('UPI app');
-      showToast('Scan the QR code with Google Pay, PhonePe, or Paytm on your phone.', 'info');
-      return;
-    }
-
-    setUpiAppLabel('UPI app chooser');
-    setUpiOutcome(env.inIframe ? 'iframe_hint' : 'launching');
-    const launched = openUpiDeepLink(built.link, 'chooser', env);
-    if (!launched) {
-      setUpiOutcome('not_installed');
-      showToast('Could not open a UPI app here. Scan the QR or copy the UPI ID to pay, then submit proof.', 'info');
-      return;
-    }
-    upiCleanupRef.current = observeUpiAppLaunch({
-      bookingId: createdBooking.id,
-      amount: createdBooking.amount,
-      appId: 'chooser',
-      onOutcome: (next) => {
-        setUpiOutcome(next);
-        if (next === 'returned') {
-          showToast('Welcome back! Submit your 12-digit UTR or screenshot so Admin can verify.', 'info');
-        } else if (next === 'not_installed') {
-          showToast('No UPI app opened. Pick an app below, scan the QR code, or copy the UPI ID.', 'info');
-        }
-      },
-    });
-  };
-
   const handleSubmitPayment = async () => {
     if (!createdBooking) return;
+    if (proofSubmitted || payState === 'loading') {
+      showToast('Payment proof already submitted and currently PENDING Admin verification.', 'info');
+      return;
+    }
     const activeUser = auth.currentUser;
     if (!activeUser || activeUser.uid !== userProfile.uid) {
       showToast('Please sign in again before submitting payment proof.', 'error');
@@ -883,6 +837,7 @@ export const PartnerProfileBookingSheet: React.FC<{
     const cleanUtr = utr.trim();
     if (!isValidUtr(cleanUtr)) {
       showToast('Enter a valid 12-digit UTR / transaction reference number.', 'error');
+      utrInputRef.current?.focus();
       return;
     }
     if ((createdBooking.paymentAttempts || 0) >= PAYMENT_SUBMISSIONS_LIMIT) {
@@ -897,7 +852,24 @@ export const PartnerProfileBookingSheet: React.FC<{
         throw new Error('Your session expired. Please sign in again.');
       }
 
-      // Duplicate UTR check using privacy-safe utr_index document get (never lists other users' payments)
+      // Duplicate submission guard: never overwrite a payment currently PENDING or already PAID
+      const existingPaySnap = await getDoc(doc(db, 'payments', createdBooking.id));
+      if (existingPaySnap.exists()) {
+        const existingStatus = String(existingPaySnap.data()?.status || '');
+        if (existingStatus === 'pending_verification' || existingStatus === 'approved') {
+          setProofSubmitted(true);
+          setPayState('success');
+          showToast(
+            existingStatus === 'approved'
+              ? 'This booking payment is already verified and PAID.'
+              : 'Payment proof already submitted and PENDING Admin verification.',
+            'info'
+          );
+          return;
+        }
+      }
+
+      // Duplicate UTR check using privacy-safe utr_index document get
       if (cleanUtr) {
         const utrSnap = await getDoc(doc(db, 'utr_index', cleanUtr));
         if (utrSnap.exists() && utrSnap.data()?.bookingId !== createdBooking.id) {
@@ -922,7 +894,6 @@ export const PartnerProfileBookingSheet: React.FC<{
           screenshotUrl = uploaded.url || '';
           screenshotMimeType = uploaded.mimeType || screenshotFile.type || 'image/jpeg';
         } catch (uploadErr) {
-          // A failed file upload must NOT block a valid UTR
           if (!cleanUtr) {
             throw new Error(
               uploadErr instanceof Error
@@ -937,7 +908,7 @@ export const PartnerProfileBookingSheet: React.FC<{
       const upiCheck = validateMerchantUpiId(settings.upiId || '');
       const validMerchantUpi = upiCheck.ok ? upiCheck.normalized.slice(0, 100) : '';
 
-      // Use merge: true so resubmitting after a rejection does not touch protected reviewedAt key
+      // Atomic creation/update only if no pending_verification/approved payment exists
       await setDoc(
         doc(db, 'payments', createdBooking.id),
         {
@@ -1000,12 +971,13 @@ export const PartnerProfileBookingSheet: React.FC<{
       });
 
       clearPendingUpiSession();
+      setProofSubmitted(true);
       setPayState('success');
-      showToast('Payment proof uploaded — awaiting verification.', 'success');
+      showToast('Payment proof submitted (PENDING Admin verification).', 'success');
       setTimeout(() => {
         onClose();
         onGoToBookings();
-      }, 900);
+      }, 950);
     } catch (err) {
       setPayState('error');
       showToast(sanitizeErrorMessage(err), 'error');
@@ -1013,618 +985,774 @@ export const PartnerProfileBookingSheet: React.FC<{
     }
   };
 
+  const presentation = getPartnerBookingPresentation(
+    step,
+    partner.displayName,
+    step === 'profile'
+      ? `${partner.area ? `${partner.area}, ` : ''}${partner.city}, ${partner.district} · ${formatINR(partner.hourlyRate)}/hr`
+      : step === 'book'
+      ? `${partner.city}, ${partner.district} · ${formatINR(partner.hourlyRate)}/hr`
+      : step === 'pay' && createdBooking
+      ? `${formatINR(createdBooking.amount)} · Manual UPI QR`
+      : undefined
+  );
+
+  const handleHeaderBack = () => {
+    if (step === 'book') {
+      setStep('profile');
+    } else if (step === 'pay') {
+      setStep('confirm');
+    } else if (step === 'confirm') {
+      onClose();
+      onGoToBookings();
+    } else {
+      onClose();
+    }
+  };
+
+  const sheetFooter =
+    step === 'profile' ? (
+      <div data-sos-avoid="bottom-bar" className="w-full">
+        <GlassButton fullWidth size="lg" gradient="white" onClick={() => setStep('book')}>
+          Book now · {formatINR(partner.hourlyRate)}/hr
+        </GlassButton>
+      </div>
+    ) : step === 'book' && bookingState !== 'success' ? (
+      <div data-sos-avoid="bottom-bar" className="flex gap-2 items-center justify-center w-full">
+        <GlassButton variant="secondary" disabled={bookingState === 'loading'} onClick={() => setStep('profile')}>
+          Back
+        </GlassButton>
+        <div className="flex-1 flex justify-center">
+          {bookingState === 'loading' ? (
+            <motion.button
+              type="button"
+              disabled
+              aria-label="Sending request"
+              initial={isOsReduced ? { opacity: 0.9 } : { scale: 1 }}
+              animate={{ scale: isOsReduced ? 1 : [0.92, 1] }}
+              transition={{ duration: 0.2 }}
+              className="w-[52px] h-[52px] rounded-full bg-gradient-to-r from-pink-500 via-fuchsia-500 to-violet-600 border border-white/55 text-white flex items-center justify-center shadow-[0_14px_36px_-10px_rgba(217,70,239,0.65)]"
+            >
+              <SpinnerGap size={22} weight="bold" className="animate-spin" />
+            </motion.button>
+          ) : (
+            <GlassButton
+              fullWidth
+              size="lg"
+              disabled={Boolean(selectedSlotIssue)}
+              asyncState={bookingState === 'error' ? 'error' : 'idle'}
+              errorLabel="Retry"
+              onClick={handleCreateBooking}
+            >
+              {selectedSlotIssue ? 'Pick an open slot' : `Confirm booking · ${formatINR(breakdown.amount)}`}
+            </GlassButton>
+          )}
+        </div>
+      </div>
+    ) : step === 'confirm' && createdBooking ? (
+      <div data-sos-avoid="bottom-bar" className="flex flex-col sm:flex-row gap-2 w-full">
+        <GlassButton
+          variant="secondary"
+          fullWidth
+          onClick={() => {
+            onClose();
+            onGoToBookings();
+          }}
+        >
+          View My Bookings
+        </GlassButton>
+        <GlassButton fullWidth size="lg" onClick={() => setStep('pay')}>
+          Submit Payment Proof · {formatINR(createdBooking.amount)}
+        </GlassButton>
+      </div>
+    ) : step === 'pay' && createdBooking ? (
+      <div data-sos-avoid="bottom-bar" className="flex flex-col gap-1.5 w-full">
+        <GlassButton
+          fullWidth
+          size="lg"
+          disabled={proofSubmitted}
+          asyncState={proofSubmitted ? 'success' : payState}
+          successLabel="PENDING Admin verification"
+          onClick={handleSubmitPayment}
+        >
+          {proofSubmitted ? 'Status: PENDING Admin verification' : 'Submit payment proof'}
+        </GlassButton>
+        <p className="text-[11px] text-center text-slate-600 dark:text-white/65">
+          Payment stays <strong>PENDING</strong> until Admin independently verifies your UTR &amp; marks it <strong>PAID</strong>.
+        </p>
+      </div>
+    ) : null;
+
   return (
-    <BottomSheet
+    <FullScreenPage
       open={Boolean(partner)}
       onClose={onClose}
-      title={step === 'profile' ? partner.displayName : step === 'book' ? 'Book outing' : 'UPI payment'}
+      onBack={handleHeaderBack}
+      backLabel={presentation.backLabel}
+      closeLabel={presentation.closeLabel}
+      title={presentation.title}
+      subtitle={presentation.subtitle}
+      bodyRef={sheetBodyRef}
+      footer={sheetFooter}
+      testId={`partner-fullscreen-${step}`}
     >
-      {step === 'profile' && (
-        <div className="flex flex-col gap-5">
-          <div className="flex items-center gap-4">
-            <div className="w-20 h-20 rounded-full overflow-hidden liquid-glass shrink-0">
-              {partner.thumbDataUrl || partner.photoUrl ? (
-                <img
-                  src={partner.thumbDataUrl || partner.photoUrl}
-                  alt={partner.displayName}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div className="w-full h-full bg-gradient-to-br from-pink-500 to-violet-600 flex items-center justify-center text-2xl font-extrabold text-white">
-                  {partner.displayName.slice(0, 1)}
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.div
+          key={step}
+          initial={reducedMotion || isOsReduced ? { opacity: 0 } : { opacity: 0, y: 18 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={reducedMotion || isOsReduced ? { opacity: 0 } : { opacity: 0, y: -12 }}
+          transition={{ duration: reducedMotion || isOsReduced ? 0.12 : 0.24, ease: [0.22, 1, 0.36, 1] }}
+        >
+      {step === 'profile' && (() => {
+        const liveStats = computeReviewStats(partnerReviews);
+        const displayCount = liveStats.count > 0 ? liveStats.count : partner.ratingCount;
+        const displayAvg = liveStats.count > 0 ? liveStats.avg : partner.ratingAvg;
+        const realMatch = computePartnerMatchScore(userProfile, partner, {
+          selectedDistrict: userProfile.district || partner.district,
+          selectedCity: userProfile.city || partner.city,
+        });
+        const adminBadges = sanitizeActivityBadges(partner.verifiedBadges);
+        const displayBadges =
+          adminBadges.length > 0
+            ? adminBadges
+            : partner.approved
+              ? sanitizeActivityBadges(partner.activityBadges)
+              : [];
+        const heroPhoto = partner.photoUrl || partner.thumbDataUrl;
+
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start pb-2">
+            {/* Left column: Hero Portrait, Key Metrics & Smart Match Score */}
+            <div className="lg:col-span-5 flex flex-col gap-4">
+              <GlassPanel strong className="p-2.5 overflow-hidden">
+                <div className="relative w-full aspect-[4/3] sm:aspect-[16/10] lg:aspect-[4/4] rounded-[22px] overflow-hidden bg-gradient-to-br from-pink-500 via-fuchsia-500 to-violet-600">
+                  {heroPhoto ? (
+                    <img
+                      src={heroPhoto}
+                      alt={partner.displayName}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-5xl font-extrabold text-white">
+                      {partner.displayName.slice(0, 1).toUpperCase()}
+                    </div>
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/25 to-transparent" />
+                  <div className="absolute inset-x-4 bottom-4 flex flex-col gap-1 text-white">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xl sm:text-2xl font-extrabold flex items-center gap-1.5 min-w-0">
+                        <span className="truncate">{partner.displayName}</span>
+                        <VerifiedTick size={20} />
+                      </h3>
+                      <span className="shrink-0 px-3 py-1 rounded-full bg-white/20 backdrop-blur-md border border-white/30 text-xs font-extrabold tabular-nums">
+                        {formatINR(partner.hourlyRate)}/hr
+                      </span>
+                    </div>
+                    <p className="text-xs font-medium text-white/85 flex items-center gap-1 truncate">
+                      <MapPin size={14} weight="duotone" className="shrink-0 text-pink-300" />
+                      <span>
+                        {partner.area ? `${partner.area}, ` : ''}{partner.city}, {partner.district} · Strictly platonic
+                      </span>
+                    </p>
+                  </div>
                 </div>
+              </GlassPanel>
+
+              <div className="grid grid-cols-3 gap-2.5 text-center">
+                <GlassPanel className="p-3">
+                  <p className="text-lg font-extrabold tabular-nums text-slate-900 dark:text-white flex items-center justify-center gap-1">
+                    <Star size={16} weight="fill" className="text-amber-400" />
+                    {displayCount > 0 ? displayAvg.toFixed(1) : 'New'}
+                  </p>
+                  <p className="text-[11px] text-slate-600 dark:text-white/65 tabular-nums">
+                    {displayCount > 0 ? `${displayCount} ${displayCount === 1 ? 'review' : 'reviews'}` : 'Rating'}
+                  </p>
+                </GlassPanel>
+                <GlassPanel className="p-3">
+                  <p className="text-lg font-extrabold tabular-nums text-slate-900 dark:text-white">
+                    {partner.completedMeets || 0}
+                  </p>
+                  <p className="text-[11px] text-slate-600 dark:text-white/65">Meets</p>
+                </GlassPanel>
+                <GlassPanel className="p-3">
+                  <p className="text-lg font-extrabold tabular-nums text-slate-900 dark:text-white">
+                    {partner.languages?.length || 1}
+                  </p>
+                  <p className="text-[11px] text-slate-600 dark:text-white/65">Languages</p>
+                </GlassPanel>
+              </div>
+
+              {realMatch.eligible && (
+                <GlassPanel className="p-4 border border-emerald-400/35 bg-emerald-500/10 flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-300 flex items-center gap-1">
+                      <Sparkle size={13} weight="fill" /> Smart Match Score
+                    </span>
+                    <span className="text-sm font-extrabold tabular-nums text-emerald-700 dark:text-emerald-200">
+                      {realMatch.score}% compatible
+                    </span>
+                  </div>
+                  <p className="text-xs font-semibold text-slate-700 dark:text-white/80">
+                    {realMatch.reasons.length > 0
+                      ? realMatch.reasons.join(' · ')
+                      : `Available in ${partner.city}, ${partner.district}`}
+                  </p>
+                </GlassPanel>
               )}
             </div>
-            <div>
-              <h3 className="text-xl font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
-                {partner.displayName}
-                <VerifiedTick size={19} />
-              </h3>
-              <p className="text-xs font-medium text-slate-600 dark:text-white/70">
-                {partner.area ? `${partner.area}, ` : ''}{partner.city}, {partner.district}
-              </p>
-              <p className="text-sm font-extrabold text-pink-600 dark:text-pink-300 mt-1 tabular-nums">
-                {formatINR(partner.hourlyRate)}/hr · Strictly platonic
-              </p>
-            </div>
-          </div>
 
-          {(() => {
-            const liveStats = computeReviewStats(partnerReviews);
-            const displayCount = liveStats.count > 0 ? liveStats.count : partner.ratingCount;
-            const displayAvg = liveStats.count > 0 ? liveStats.avg : partner.ratingAvg;
-            return (
-              <>
-                <div className="grid grid-cols-3 gap-2.5 text-center">
-                  <GlassPanel className="p-3">
-                    <p className="text-lg font-extrabold tabular-nums text-slate-900 dark:text-white flex items-center justify-center gap-1">
-                      <Star size={16} weight="fill" className="text-amber-400" />
-                      {displayCount > 0 ? displayAvg.toFixed(1) : 'New'}
-                    </p>
-                    <p className="text-[11px] text-slate-600 dark:text-white/65 tabular-nums">
-                      {displayCount > 0 ? `${displayCount} ${displayCount === 1 ? 'review' : 'reviews'}` : 'Rating'}
-                    </p>
-                  </GlassPanel>
-                  <GlassPanel className="p-3">
-                    <p className="text-lg font-extrabold tabular-nums text-slate-900 dark:text-white">
-                      {partner.completedMeets || 0}
-                    </p>
-                    <p className="text-[11px] text-slate-600 dark:text-white/65">Meets</p>
-                  </GlassPanel>
-                  <GlassPanel className="p-3">
-                    <p className="text-lg font-extrabold tabular-nums text-slate-900 dark:text-white">
-                      {partner.languages?.length || 1}
-                    </p>
-                    <p className="text-[11px] text-slate-600 dark:text-white/65">Languages</p>
-                  </GlassPanel>
-                </div>
-
+            {/* Right column: Bio, Activities, Verified Badges & Full Customer Reviews */}
+            <div className="lg:col-span-7 flex flex-col gap-4">
+              <GlassPanel strong className="p-4 sm:p-5 flex flex-col gap-3">
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-600 dark:text-white/65">
+                  About {partner.displayName}
+                </h4>
                 {partner.headline && (
-                  <p className="text-sm font-bold text-slate-900 dark:text-white">{partner.headline}</p>
+                  <p className="text-base font-extrabold text-slate-900 dark:text-white">{partner.headline}</p>
                 )}
-                <p className="text-sm text-slate-700 dark:text-white/80 leading-relaxed">
+                <p className="text-sm text-slate-700 dark:text-white/85 leading-relaxed whitespace-pre-line">
                   {partner.bio || 'Verified VeloPal companion available for public, platonic outings.'}
                 </p>
 
-                {(() => {
-                  const realMatch = computePartnerMatchScore(userProfile, partner, {
-                    selectedDistrict: userProfile.district || partner.district,
-                    selectedCity: userProfile.city || partner.city,
-                  });
-                  if (!realMatch.eligible || realMatch.reasons.length === 0) return null;
-                  return (
-                    <GlassPanel className="p-3.5 border border-emerald-400/35 bg-emerald-500/10 flex flex-col gap-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-300 flex items-center gap-1">
-                          <Sparkle size={13} weight="fill" /> Smart Match Score
-                        </span>
-                        <span className="text-xs font-extrabold tabular-nums text-emerald-700 dark:text-emerald-200">
-                          {realMatch.score}% compatible
-                        </span>
-                      </div>
-                      <p className="text-xs font-semibold text-slate-700 dark:text-white/80">
-                        {realMatch.reasons.join(' · ')}
-                      </p>
-                    </GlassPanel>
-                  );
-                })()}
+                {partner.languages && partner.languages.length > 0 && (
+                  <p className="text-xs font-semibold text-slate-600 dark:text-white/70 pt-1">
+                    Speaks: <span className="text-slate-900 dark:text-white font-bold">{partner.languages.join(', ')}</span>
+                  </p>
+                )}
 
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap gap-2 pt-1">
                   {(partner.activities || []).map((a) => (
                     <span key={a} className="px-3 py-1.5 rounded-full liquid-glass text-xs font-semibold text-slate-800 dark:text-white/90 capitalize">
                       {a}
                     </span>
                   ))}
                 </div>
+              </GlassPanel>
 
-                {(() => {
-                  const adminBadges = sanitizeActivityBadges(partner.verifiedBadges);
-                  const displayBadges =
-                    adminBadges.length > 0
-                      ? adminBadges
-                      : partner.approved
-                        ? sanitizeActivityBadges(partner.activityBadges)
-                        : [];
-                  if (displayBadges.length === 0) return null;
-                  return (
-                    <div className="flex flex-col gap-1.5">
-                      <p className="text-[11px] font-extrabold uppercase tracking-wider text-cyan-700 dark:text-cyan-300 flex items-center gap-1">
-                        <ShieldCheck size={13} weight="fill" /> Verified Activity Badges
-                      </p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {displayBadges.map((badge) => (
-                          <span
-                            key={badge}
-                            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-gradient-to-r from-cyan-500/18 to-indigo-500/18 border border-cyan-400/45 text-xs font-extrabold text-cyan-900 dark:text-cyan-100"
-                          >
-                            <Sparkle size={12} weight="fill" className="text-cyan-500 dark:text-cyan-300" />
-                            {badge}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                <div className="flex flex-col gap-2.5 pt-1">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-700 dark:text-white/75">
-                      Customer reviews
-                    </h4>
-                    {liveStats.count > 0 && (
-                      <span className="text-xs font-bold text-amber-500 tabular-nums">
-                        {liveStats.avg.toFixed(1)} ★ ({liveStats.count})
+              {displayBadges.length > 0 && (
+                <GlassPanel className="p-4 flex flex-col gap-2">
+                  <p className="text-[11px] font-extrabold uppercase tracking-wider text-cyan-700 dark:text-cyan-300 flex items-center gap-1">
+                    <ShieldCheck size={13} weight="fill" /> Verified Activity Badges
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {displayBadges.map((badge) => (
+                      <span
+                        key={badge}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-gradient-to-r from-cyan-500/18 to-indigo-500/18 border border-cyan-400/45 text-xs font-extrabold text-cyan-900 dark:text-cyan-100"
+                      >
+                        <Sparkle size={12} weight="fill" className="text-cyan-500 dark:text-cyan-300" />
+                        {badge}
                       </span>
-                    )}
+                    ))}
                   </div>
+                </GlassPanel>
+              )}
 
-                  {reviewsLoading ? (
-                    <p className="text-xs text-slate-600 dark:text-white/65">Loading reviews…</p>
-                  ) : partnerReviews.length === 0 ? (
-                    <GlassPanel className="p-3.5 text-xs text-slate-600 dark:text-white/70">
-                      No reviews yet — be the first to rate {partner.displayName} after a completed outing.
-                    </GlassPanel>
-                  ) : (
-                    <>
-                      <GlassPanel className="p-3.5 flex flex-col gap-1.5">
-                        {([5, 4, 3, 2, 1] as const).map((star) => {
-                          const cnt = liveStats.breakdown[star] || 0;
-                          const pct = liveStats.count > 0 ? Math.round((cnt / liveStats.count) * 100) : 0;
-                          return (
-                            <div key={star} className="flex items-center gap-2 text-[11px] tabular-nums">
-                              <span className="w-6 font-bold text-slate-700 dark:text-white/80">{star}★</span>
-                              <div className="flex-1 h-1.5 rounded-full bg-slate-300/40 dark:bg-white/10 overflow-hidden">
-                                <div
-                                  className="h-full rounded-full bg-amber-400"
-                                  style={{ width: `${pct}%` }}
-                                />
-                              </div>
-                              <span className="w-6 text-right text-slate-600 dark:text-white/65">{cnt}</span>
-                            </div>
-                          );
-                        })}
-                      </GlassPanel>
-                      <div className="flex flex-col gap-2 max-h-52 overflow-y-auto pr-0.5">
-                        {partnerReviews.slice(0, 6).map((rev) => (
-                          <GlassPanel key={rev.id} className="p-3.5 flex flex-col gap-1.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
-                                {rev.fromName || 'VeloPal Customer'}
-                              </span>
-                              <span className="inline-flex items-center gap-0.5 text-amber-400 shrink-0">
-                                {[1, 2, 3, 4, 5].map((n) => (
-                                  <Star key={n} size={12} weight={n <= rev.rating ? 'fill' : 'regular'} />
-                                ))}
-                              </span>
-                            </div>
-                            {rev.tags && rev.tags.length > 0 && (
-                              <p className="text-[11px] font-semibold text-pink-600 dark:text-pink-300">
-                                {rev.tags.join(' · ')}
-                              </p>
-                            )}
-                            {rev.comment ? (
-                              <p className="text-xs text-slate-700 dark:text-white/80 leading-relaxed">
-                                {rev.comment}
-                              </p>
-                            ) : (
-                              <p className="text-[11px] text-slate-500 dark:text-white/55">
-                                Verified {rev.rating}-star rating
-                              </p>
-                            )}
-                          </GlassPanel>
-                        ))}
-                      </div>
-                    </>
+              <div className="flex flex-col gap-2.5">
+                <div className="flex items-center justify-between px-0.5">
+                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-700 dark:text-white/75">
+                    Customer reviews
+                  </h4>
+                  {liveStats.count > 0 && (
+                    <span className="text-xs font-bold text-amber-500 tabular-nums">
+                      {liveStats.avg.toFixed(1)} ★ ({liveStats.count})
+                    </span>
                   )}
                 </div>
 
-                <GlassButton fullWidth gradient="white" onClick={() => setStep('book')}>
-                  Let&apos;s go · Book now
-                </GlassButton>
-              </>
-            );
-          })()}
-        </div>
-      )}
+                {reviewsLoading ? (
+                  <p className="text-xs text-slate-600 dark:text-white/65">Loading reviews…</p>
+                ) : partnerReviews.length === 0 ? (
+                  <GlassPanel className="p-4 text-xs text-slate-600 dark:text-white/70">
+                    No reviews yet — be the first to rate {partner.displayName} after a completed outing.
+                  </GlassPanel>
+                ) : (
+                  <>
+                    <GlassPanel className="p-4 flex flex-col gap-1.5">
+                      {([5, 4, 3, 2, 1] as const).map((star) => {
+                        const cnt = liveStats.breakdown[star] || 0;
+                        const pct = liveStats.count > 0 ? Math.round((cnt / liveStats.count) * 100) : 0;
+                        return (
+                          <div key={star} className="flex items-center gap-2 text-[11px] tabular-nums">
+                            <span className="w-6 font-bold text-slate-700 dark:text-white/80">{star}★</span>
+                            <div className="flex-1 h-1.5 rounded-full bg-slate-300/40 dark:bg-white/10 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-amber-400"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <span className="w-6 text-right text-slate-600 dark:text-white/65">{cnt}</span>
+                          </div>
+                        );
+                      })}
+                    </GlassPanel>
+                    <div className="flex flex-col gap-2.5">
+                      {partnerReviews.slice(0, 6).map((rev) => (
+                        <GlassPanel key={rev.id} className="p-4 flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                              {rev.fromName || 'VeloPal Customer'}
+                            </span>
+                            <span className="inline-flex items-center gap-0.5 text-amber-400 shrink-0">
+                              {[1, 2, 3, 4, 5].map((n) => (
+                                <Star key={n} size={12} weight={n <= rev.rating ? 'fill' : 'regular'} />
+                              ))}
+                            </span>
+                          </div>
+                          {rev.tags && rev.tags.length > 0 && (
+                            <p className="text-[11px] font-semibold text-pink-600 dark:text-pink-300">
+                              {rev.tags.join(' · ')}
+                            </p>
+                          )}
+                          {rev.comment ? (
+                            <p className="text-xs text-slate-700 dark:text-white/80 leading-relaxed">
+                              {rev.comment}
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-slate-500 dark:text-white/55">
+                              Verified {rev.rating}-star rating
+                            </p>
+                          )}
+                        </GlassPanel>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {step === 'book' && (
-        <div className="flex flex-col gap-4">
-          <div>
-            <p className="text-xs font-bold text-slate-700 dark:text-white/80 mb-2">Pick an activity</p>
-            <div className="flex flex-wrap gap-2">
-              {ACTIVITIES.map((a) => (
-                <GlassButton
-                  key={a.id}
-                  variant="chip"
-                  selected={activity === a.id}
-                  onClick={() => setActivity(a.id)}
-                >
-                  {ACTIVITY_ICONS[a.id]}
-                  <span>{a.shortLabel}</span>
-                </GlassButton>
-              ))}
-            </div>
-          </div>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start pb-2">
+          <div className="lg:col-span-7 flex flex-col gap-4">
+            <GlassPanel className="p-3.5 flex items-center gap-3 min-w-0">
+              <div className="w-12 h-12 rounded-full overflow-hidden liquid-glass shrink-0">
+                {partner.thumbDataUrl || partner.photoUrl ? (
+                  <img
+                    src={partner.thumbDataUrl || partner.photoUrl}
+                    alt={partner.displayName}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full bg-gradient-to-br from-pink-500 to-violet-600 flex items-center justify-center text-base font-extrabold text-white">
+                    {partner.displayName.slice(0, 1)}
+                  </div>
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1 truncate">
+                  <span className="truncate">{partner.displayName}</span>
+                  <VerifiedTick size={15} />
+                </p>
+                <p className="text-xs text-slate-600 dark:text-white/70 truncate">
+                  {partner.city}, {partner.district} · {formatINR(partner.hourlyRate)}/hr
+                </p>
+              </div>
+            </GlassPanel>
 
-          <div className="grid grid-cols-2 gap-3">
-            <label className="flex flex-col gap-1 text-xs font-bold text-slate-700 dark:text-white/80">
-              <span className="flex items-center gap-1"><CalendarBlank size={14} weight="duotone" /> Date</span>
-              <input
-                type="date"
-                value={date}
-                min={getLocalDateString()}
-                onChange={(e) => {
-                  setDate(e.target.value);
+            <div>
+              <p className="text-xs font-bold text-slate-700 dark:text-white/80 mb-2">Pick an activity</p>
+              <div className="flex flex-wrap gap-2">
+                {ACTIVITIES.map((a) => (
+                  <GlassButton
+                    key={a.id}
+                    variant="chip"
+                    selected={activity === a.id}
+                    onClick={() => setActivity(a.id)}
+                  >
+                    {ACTIVITY_ICONS[a.id]}
+                    <span>{a.shortLabel}</span>
+                  </GlassButton>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="flex flex-col gap-1 text-xs font-bold text-slate-700 dark:text-white/80 min-w-0">
+                <span className="flex items-center gap-1"><CalendarBlank size={14} weight="duotone" /> Date</span>
+                <input
+                  type="date"
+                  value={date}
+                  min={getLocalDateString()}
+                  onChange={(e) => {
+                    setDate(e.target.value);
+                    setBookingError('');
+                    if (bookingState === 'error') setBookingState('idle');
+                  }}
+                  className="w-full min-w-0 h-12 rounded-2xl liquid-glass px-3 text-sm text-slate-900 dark:text-white outline-none"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-bold text-slate-700 dark:text-white/80 min-w-0">
+                <span className="flex items-center gap-1"><Clock size={14} weight="duotone" /> Start time</span>
+                <input
+                  type="time"
+                  value={startTime}
+                  onChange={(e) => {
+                    setStartTime(e.target.value);
+                    setBookingError('');
+                    if (bookingState === 'error') setBookingState('idle');
+                  }}
+                  className="w-full min-w-0 h-12 rounded-2xl liquid-glass px-3 text-sm text-slate-900 dark:text-white outline-none"
+                />
+              </label>
+            </div>
+
+            <div>
+              <p className="text-xs font-bold text-slate-700 dark:text-white/80 mb-2">Duration (30-min steps)</p>
+              <StepperButton
+                hours={durationHours}
+                hourlyRate={partner.hourlyRate}
+                onChange={(next) => {
+                  setDurationHours(next);
                   setBookingError('');
                   if (bookingState === 'error') setBookingState('idle');
                 }}
-                className="h-12 rounded-2xl liquid-glass px-3 text-sm text-slate-900 dark:text-white outline-none"
               />
-            </label>
-            <label className="flex flex-col gap-1 text-xs font-bold text-slate-700 dark:text-white/80">
-              <span className="flex items-center gap-1"><Clock size={14} weight="duotone" /> Start time</span>
-              <input
-                type="time"
-                value={startTime}
-                onChange={(e) => {
-                  setStartTime(e.target.value);
-                  setBookingError('');
-                  if (bookingState === 'error') setBookingState('idle');
-                }}
-                className="h-12 rounded-2xl liquid-glass px-3 text-sm text-slate-900 dark:text-white outline-none"
-              />
-            </label>
-          </div>
-
-          <div>
-            <p className="text-xs font-bold text-slate-700 dark:text-white/80 mb-2">Duration (30-min steps)</p>
-            <StepperButton
-              hours={durationHours}
-              hourlyRate={partner.hourlyRate}
-              onChange={(next) => {
-                setDurationHours(next);
-                setBookingError('');
-                if (bookingState === 'error') setBookingState('idle');
-              }}
-            />
-          </div>
-
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <p className="text-xs font-bold text-slate-700 dark:text-white/80">
-                Available time slots
-              </p>
-              <span className="text-[11px] font-semibold text-slate-500 dark:text-white/60">
-                {slotsLoading
-                  ? 'Checking…'
-                  : `${availableSlots.filter((s) => s.available).length} open`}
-              </span>
             </div>
-            <div className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-              {availableSlots
-                .filter((s) => s.reason !== 'past')
-                .map((slot) => {
-                  const isSelected = startTime === slot.time;
-                  return (
+
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-xs font-bold text-slate-700 dark:text-white/80">
+                  Available time slots
+                </p>
+                <span className="text-[11px] font-semibold text-slate-500 dark:text-white/60">
+                  {slotsLoading
+                    ? 'Checking…'
+                    : `${availableSlots.filter((s) => s.available).length} open`}
+                </span>
+              </div>
+              <div className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+                {availableSlots
+                  .filter((s) => s.reason !== 'past')
+                  .map((slot) => {
+                    const isSelected = startTime === slot.time;
+                    return (
+                      <button
+                        key={slot.time}
+                        type="button"
+                        disabled={!slot.available}
+                        onClick={() => {
+                          setStartTime(slot.time);
+                          setBookingError('');
+                          if (bookingState === 'error') setBookingState('idle');
+                        }}
+                        className={`shrink-0 min-h-[36px] px-3 py-1.5 rounded-full text-[11px] font-bold border transition ${
+                          !slot.available
+                            ? 'bg-slate-200/50 dark:bg-white/5 border-slate-300/40 dark:border-white/10 text-slate-400 dark:text-white/30 line-through cursor-not-allowed'
+                            : isSelected
+                            ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-950 dark:border-white shadow-sm'
+                            : 'liquid-glass border-white/40 dark:border-white/15 text-slate-800 dark:text-white hover:bg-white/40 dark:hover:bg-white/15'
+                        }`}
+                      >
+                        {slot.label}
+                      </button>
+                    );
+                  })}
+              </div>
+              {selectedSlotIssue && (
+                <div className="mt-2 rounded-2xl bg-amber-500/15 border border-amber-400/50 px-3 py-2 flex items-center justify-between gap-2 text-[11px] font-bold text-amber-800 dark:text-amber-200">
+                  <span>{selectedSlotIssue}</span>
+                  {nextOpenSlot && (
                     <button
-                      key={slot.time}
                       type="button"
-                      disabled={!slot.available}
                       onClick={() => {
-                        setStartTime(slot.time);
+                        setStartTime(nextOpenSlot.time);
                         setBookingError('');
                         if (bookingState === 'error') setBookingState('idle');
                       }}
-                      className={`shrink-0 px-3 py-1.5 rounded-full text-[11px] font-bold border transition ${
-                        !slot.available
-                          ? 'bg-slate-200/50 dark:bg-white/5 border-slate-300/40 dark:border-white/10 text-slate-400 dark:text-white/30 line-through cursor-not-allowed'
-                          : isSelected
-                          ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-950 dark:border-white shadow-sm'
-                          : 'liquid-glass border-white/40 dark:border-white/15 text-slate-800 dark:text-white hover:bg-white/40 dark:hover:bg-white/15'
-                      }`}
+                      className="shrink-0 underline underline-offset-2 whitespace-nowrap"
                     >
-                      {slot.label}
+                      Use {formatSlotLabel(nextOpenSlot.time)}
                     </button>
-                  );
-                })}
+                  )}
+                </div>
+              )}
             </div>
-            {selectedSlotIssue && (
-              <div className="mt-2 rounded-2xl bg-amber-500/15 border border-amber-400/50 px-3 py-2 flex items-center justify-between gap-2 text-[11px] font-bold text-amber-800 dark:text-amber-200">
-                <span>{selectedSlotIssue}</span>
-                {nextOpenSlot && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStartTime(nextOpenSlot.time);
-                      setBookingError('');
-                      if (bookingState === 'error') setBookingState('idle');
-                    }}
-                    className="shrink-0 underline underline-offset-2 whitespace-nowrap"
-                  >
-                    Use {formatSlotLabel(nextOpenSlot.time)}
-                  </button>
-                )}
-              </div>
-            )}
+
+            <label className="flex flex-col gap-1 text-xs font-bold text-slate-700 dark:text-white/80">
+              <span>Public meeting place (required)</span>
+              <input
+                type="text"
+                value={meetingPlace}
+                onChange={(e) => setMeetingPlace(e.target.value)}
+                placeholder="e.g. Starbucks Anna Nagar Tower Park"
+                className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-white/45 outline-none"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-xs font-bold text-slate-700 dark:text-white/80">
+              <span>Notes (optional, strictly platonic)</span>
+              <input
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="e.g. Practicing conversational Tamil over coffee"
+                className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-white/45 outline-none"
+              />
+            </label>
           </div>
 
-          <label className="flex flex-col gap-1 text-xs font-bold text-slate-700 dark:text-white/80">
-            <span>Public meeting place (required)</span>
-            <input
-              type="text"
-              value={meetingPlace}
-              onChange={(e) => setMeetingPlace(e.target.value)}
-              placeholder="e.g. Starbucks Anna Nagar Tower Park"
-              className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-white/45 outline-none"
-            />
-          </label>
+          <div className="lg:col-span-5 flex flex-col gap-4">
+            <GlassPanel strong className="p-4 sm:p-5 text-xs flex flex-col gap-2">
+              <h4 className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600 dark:text-white/65">
+                Payment summary
+              </h4>
+              <div className="flex justify-between font-bold text-slate-900 dark:text-white">
+                <span>{breakdown.summaryText}</span>
+                <span className="tabular-nums">{formatINR(breakdown.amount)}</span>
+              </div>
+              <div className="flex justify-between text-slate-600 dark:text-white/70">
+                <span>{breakdown.feeSummaryLabel}</span>
+                <span className="tabular-nums">{formatINR(breakdown.platformFee)}</span>
+              </div>
+              <div className="flex justify-between text-slate-600 dark:text-white/70">
+                <span>Partner earning (after fee)</span>
+                <span className="tabular-nums">{formatINR(breakdown.partnerEarning)}</span>
+              </div>
+              <div className="flex justify-between pt-2 mt-1 border-t border-white/20 font-extrabold text-sm text-slate-900 dark:text-white">
+                <span>Total payable</span>
+                <span className="tabular-nums">{formatINR(breakdown.amount)}</span>
+              </div>
+            </GlassPanel>
 
-          <label className="flex flex-col gap-1 text-xs font-bold text-slate-700 dark:text-white/80">
-            <span>Notes (optional, strictly platonic)</span>
-            <input
-              type="text"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="e.g. Practicing conversational Tamil over coffee"
-              className="h-12 rounded-2xl liquid-glass px-4 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-white/45 outline-none"
-            />
-          </label>
+            <GlassPanel className="p-4 text-[11px] text-slate-600 dark:text-white/75 flex items-start gap-2 leading-relaxed">
+              <ShieldCheck size={16} weight="duotone" className="text-emerald-500 shrink-0 mt-0.5" />
+              <span>Free cancel &gt;24h before · 50% inside 24h · Meet strictly in verified public venues.</span>
+            </GlassPanel>
 
-          <GlassPanel className="p-4 text-xs flex flex-col gap-1.5">
-            <div className="flex justify-between font-bold text-slate-900 dark:text-white">
-              <span>{breakdown.summaryText}</span>
-              <span className="tabular-nums">{formatINR(breakdown.amount)}</span>
+            {/* Inline failure shake + red cross message */}
+            <AnimatePresence>
+              {bookingState === 'error' && bookingError && (
+                <motion.div
+                  initial={isOsReduced ? { opacity: 0 } : { opacity: 0, x: 0 }}
+                  animate={
+                    isOsReduced || reducedMotion
+                      ? { opacity: 1 }
+                      : { opacity: 1, x: [0, -8, 8, -6, 6, -3, 0] }
+                  }
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.4 }}
+                  className="rounded-2xl bg-rose-500/18 border border-rose-400/55 px-3.5 py-2.5 flex items-center gap-2 text-xs font-bold text-rose-700 dark:text-rose-200"
+                >
+                  <XCircle size={18} weight="fill" className="text-rose-500 shrink-0" />
+                  <span>{bookingError}</span>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {/* Paper-plane + sparkle trail + "Request sent" glass card overlay (only after real write succeeds) */}
+            <AnimatePresence>
+              {bookingState === 'success' && (
+                <motion.div
+                  initial={isOsReduced ? { opacity: 0 } : { opacity: 0, y: 18, scale: 0.96 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.34, ease: [0.22, 1, 0.36, 1] }}
+                  className="relative overflow-hidden rounded-[26px] liquid-glass-strong liquid-rim border border-emerald-300/50 p-5 flex flex-col items-center text-center gap-2.5 shadow-2xl"
+                >
+                  {!reducedMotion && !isOsReduced && (
+                    <div className="relative h-10 w-full flex items-center justify-center pointer-events-none">
+                      {[0, 1, 2].map((i) => (
+                        <motion.span
+                          key={i}
+                          aria-hidden="true"
+                          initial={{ opacity: 0, x: -10 - i * 10, y: 8 + i * 5, scale: 0.5 }}
+                          animate={{
+                            opacity: [0, 0.95, 0],
+                            x: 18 + i * 10,
+                            y: -16 - i * 6,
+                            scale: [0.6, 1.1, 0.3],
+                          }}
+                          transition={{ duration: 0.72, delay: i * 0.08, ease: 'easeOut' }}
+                          className="absolute text-amber-300 dark:text-cyan-300"
+                        >
+                          <Sparkle size={14 - i * 2} weight="fill" />
+                        </motion.span>
+                      ))}
+                      <motion.div
+                        initial={{ opacity: 0, x: -24, y: 18, scale: 0.85, rotate: -10 }}
+                        animate={{ opacity: [0, 1, 1, 0], x: [-24, 6, 48], y: [18, -6, -34], scale: [0.85, 1.12, 0.8], rotate: [-10, 0, 14] }}
+                        transition={{ duration: 0.88, ease: [0.22, 1, 0.36, 1] }}
+                        className="w-11 h-11 rounded-full liquid-glass-strong border border-white/60 flex items-center justify-center text-pink-500 dark:text-cyan-300 shadow-lg"
+                      >
+                        <PaperPlaneTilt size={20} weight="duotone" />
+                      </motion.div>
+                    </div>
+                  )}
+
+                  <motion.div
+                    initial={isOsReduced ? { opacity: 0 } : { opacity: 0, scale: 0.7 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    transition={{ duration: 0.25, delay: reducedMotion || isOsReduced ? 0 : 0.14 }}
+                    className="w-11 h-11 rounded-full bg-emerald-500/20 border border-emerald-400/50 flex items-center justify-center text-emerald-500"
+                  >
+                    <CheckCircle size={26} weight="duotone" />
+                  </motion.div>
+                  <p className="text-sm font-extrabold text-slate-900 dark:text-white">
+                    Request sent to {partner.displayName}
+                  </p>
+                  <p className="text-[11px] font-medium text-slate-600 dark:text-white/75">
+                    Opening booking confirmation…
+                  </p>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+        </div>
+      )}
+
+      {step === 'confirm' && createdBooking && (
+        <div className="max-w-xl mx-auto w-full flex flex-col gap-4 py-2">
+          <GlassPanel strong className="p-6 border border-emerald-400/45 bg-emerald-500/12 flex flex-col items-center text-center gap-2.5">
+            <div className="w-14 h-14 rounded-full bg-emerald-500/20 border border-emerald-400/50 flex items-center justify-center text-emerald-500">
+              <CheckCircle size={32} weight="duotone" />
             </div>
-            <div className="flex justify-between text-slate-600 dark:text-white/70">
-              <span>{breakdown.feeSummaryLabel}</span>
-              <span className="tabular-nums">{formatINR(breakdown.platformFee)}</span>
-            </div>
-            <div className="flex justify-between text-slate-600 dark:text-white/70">
-              <span>Partner earning (after fee)</span>
-              <span className="tabular-nums">{formatINR(breakdown.partnerEarning)}</span>
+            <h3 className="text-xl font-extrabold text-slate-900 dark:text-white">
+              Booking request created!
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-600 dark:text-white/75 leading-relaxed">
+              Complete UPI payment so Admin can verify the transaction and confirm your outing with {createdBooking.partnerName}.
+            </p>
+            <div className="w-full mt-1 rounded-2xl liquid-glass border border-white/30 dark:border-white/15 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-left">
+              <div className="min-w-0 flex-1">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-white/60">
+                  Booking ID
+                </p>
+                <p className="text-xs font-extrabold text-slate-900 dark:text-white break-all tabular-nums leading-snug">
+                  {createdBooking.id}
+                </p>
+              </div>
+              <div className="shrink-0 self-start sm:self-center">
+                <LiquidCopy value={createdBooking.id} label="Copy ID" />
+              </div>
             </div>
           </GlassPanel>
 
-          <p className="text-[11px] text-slate-600 dark:text-white/70 flex items-center gap-1.5">
-            <ShieldCheck size={15} weight="duotone" className="text-emerald-500 shrink-0" />
-            Free cancel &gt;24h before · 50% inside 24h · Public places only.
-          </p>
-
-          {/* Inline failure shake + red cross message */}
-          <AnimatePresence>
-            {bookingState === 'error' && bookingError && (
-              <motion.div
-                initial={isOsReduced ? { opacity: 0 } : { opacity: 0, x: 0 }}
-                animate={
-                  isOsReduced || reducedMotion
-                    ? { opacity: 1 }
-                    : { opacity: 1, x: [0, -8, 8, -6, 6, -3, 0] }
-                }
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.4 }}
-                className="rounded-2xl bg-rose-500/18 border border-rose-400/55 px-3.5 py-2.5 flex items-center gap-2 text-xs font-bold text-rose-700 dark:text-rose-200"
-              >
-                <XCircle size={18} weight="fill" className="text-rose-500 shrink-0" />
-                <span>{bookingError}</span>
-              </motion.div>
-            )}
-          </AnimatePresence>
-
-          {/* Paper-plane + sparkle trail + "Request sent" glass card overlay (only after real write succeeds) */}
-          <AnimatePresence>
-            {bookingState === 'success' && (
-              <motion.div
-                initial={isOsReduced ? { opacity: 0 } : { opacity: 0, y: 18, scale: 0.96 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.34, ease: [0.22, 1, 0.36, 1] }}
-                className="relative overflow-hidden rounded-[26px] liquid-glass-strong liquid-rim border border-emerald-300/50 p-5 flex flex-col items-center text-center gap-2.5 shadow-2xl"
-              >
-                {!reducedMotion && !isOsReduced && (
-                  <div className="relative h-10 w-full flex items-center justify-center pointer-events-none">
-                    {/* Small sparkle trail */}
-                    {[0, 1, 2].map((i) => (
-                      <motion.span
-                        key={i}
-                        aria-hidden="true"
-                        initial={{ opacity: 0, x: -10 - i * 10, y: 8 + i * 5, scale: 0.5 }}
-                        animate={{
-                          opacity: [0, 0.95, 0],
-                          x: 18 + i * 10,
-                          y: -16 - i * 6,
-                          scale: [0.6, 1.1, 0.3],
-                        }}
-                        transition={{ duration: 0.72, delay: i * 0.08, ease: 'easeOut' }}
-                        className="absolute text-amber-300 dark:text-cyan-300"
-                      >
-                        <Sparkle size={14 - i * 2} weight="fill" />
-                      </motion.span>
-                    ))}
-                    {/* Flying glass paper-plane */}
-                    <motion.div
-                      initial={{ opacity: 0, x: -24, y: 18, scale: 0.85, rotate: -10 }}
-                      animate={{ opacity: [0, 1, 1, 0], x: [ -24, 6, 48 ], y: [ 18, -6, -34 ], scale: [0.85, 1.12, 0.8], rotate: [-10, 0, 14] }}
-                      transition={{ duration: 0.88, ease: [0.22, 1, 0.36, 1] }}
-                      className="w-11 h-11 rounded-full liquid-glass-strong border border-white/60 flex items-center justify-center text-pink-500 dark:text-cyan-300 shadow-lg"
-                    >
-                      <PaperPlaneTilt size={20} weight="duotone" />
-                    </motion.div>
-                  </div>
-                )}
-
-                <motion.div
-                  initial={isOsReduced ? { opacity: 0 } : { opacity: 0, scale: 0.7 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  transition={{ duration: 0.25, delay: reducedMotion || isOsReduced ? 0 : 0.14 }}
-                  className="w-11 h-11 rounded-full bg-emerald-500/20 border border-emerald-400/50 flex items-center justify-center text-emerald-500"
-                >
-                  <CheckCircle size={26} weight="duotone" />
-                </motion.div>
-                <p className="text-sm font-extrabold text-slate-900 dark:text-white">
-                  Request sent to {partner.displayName}
-                </p>
-                <p className="text-[11px] font-medium text-slate-600 dark:text-white/75">
-                  Opening UPI payment…
-                </p>
-              </motion.div>
-            )}
-          </AnimatePresence>
-
-          {bookingState !== 'success' && (
-            <div className="flex gap-2 items-center justify-center">
-              <GlassButton variant="secondary" disabled={bookingState === 'loading'} onClick={() => setStep('profile')}>
-                Back
-              </GlassButton>
-              <div className="flex-1 flex justify-center">
-                {bookingState === 'loading' ? (
-                  <motion.button
-                    type="button"
-                    disabled
-                    aria-label="Sending request"
-                    initial={isOsReduced ? { opacity: 0.9 } : { scale: 1 }}
-                    animate={{ scale: isOsReduced ? 1 : [0.92, 1] }}
-                    transition={{ duration: 0.2 }}
-                    className="w-[52px] h-[52px] rounded-full bg-gradient-to-r from-pink-500 via-fuchsia-500 to-violet-600 border border-white/55 text-white flex items-center justify-center shadow-[0_14px_36px_-10px_rgba(217,70,239,0.65)]"
-                  >
-                    <SpinnerGap size={22} weight="bold" className="animate-spin" />
-                  </motion.button>
-                ) : (
-                  <GlassButton
-                    fullWidth
-                    disabled={Boolean(selectedSlotIssue)}
-                    asyncState={bookingState === 'error' ? 'error' : 'idle'}
-                    errorLabel="Retry"
-                    onClick={handleCreateBooking}
-                  >
-                    {selectedSlotIssue ? 'Pick an open slot' : `Let's go · ${formatINR(breakdown.amount)}`}
-                  </GlassButton>
-                )}
-              </div>
+          <GlassPanel strong className="p-5 text-xs sm:text-sm flex flex-col gap-2.5">
+            <div className="flex justify-between items-start gap-3">
+              <span className="text-slate-600 dark:text-white/70 shrink-0">Companion</span>
+              <span className="font-extrabold text-slate-900 dark:text-white text-right break-words min-w-0">{createdBooking.partnerName}</span>
             </div>
-          )}
+            <div className="flex justify-between items-start gap-3">
+              <span className="text-slate-600 dark:text-white/70 shrink-0">Activity</span>
+              <span className="font-bold text-slate-900 dark:text-white capitalize text-right">{createdBooking.activity}</span>
+            </div>
+            <div className="flex justify-between items-start gap-3">
+              <span className="text-slate-600 dark:text-white/70 shrink-0">Date &amp; time</span>
+              <span className="font-bold text-slate-900 dark:text-white tabular-nums text-right break-words min-w-0">
+                {createdBooking.date} · {createdBooking.startTime} ({createdBooking.durationHours} hr)
+              </span>
+            </div>
+            <div className="flex justify-between items-start gap-3">
+              <span className="text-slate-600 dark:text-white/70 shrink-0">Meeting spot</span>
+              <span className="font-bold text-slate-900 dark:text-white text-right break-words min-w-0 max-w-[65%]">
+                {createdBooking.meetingPlace}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2 pt-2 border-t border-white/15 font-extrabold text-sm sm:text-base text-slate-900 dark:text-white">
+              <span>Total payable</span>
+              <span className="tabular-nums">{formatINR(createdBooking.amount)}</span>
+            </div>
+          </GlassPanel>
         </div>
       )}
 
       {step === 'pay' && createdBooking && (
-        <div className="flex flex-col gap-4">
-          <GlassPanel className="p-4 text-center flex flex-col items-center gap-3">
-            <p className="text-xs font-bold text-amber-600 dark:text-amber-300">
-              Booking requested — pay via UPI so Admin can confirm it
-            </p>
-            <p className="text-3xl font-extrabold font-dot text-slate-900 dark:text-white tabular-nums">
-              {formatINR(createdBooking.amount)}
-            </p>
-            <p className="text-[11px] font-semibold text-slate-600 dark:text-white/70 tabular-nums">
-              {formatINR(createdBooking.hourlyRate)}/hr × {createdBooking.durationHours} hr (Fee {formatINR(createdBooking.platformFee)} · Partner {formatINR(createdBooking.partnerEarning)})
-            </p>
-            {upiError ? (
-              <p className="text-xs font-bold text-rose-600 dark:text-rose-300 bg-rose-500/15 border border-rose-400/40 rounded-2xl p-3">
-                {upiError}
-              </p>
-            ) : (
-              <>
-                {qrDataUrl && (
-                  <img src={qrDataUrl} alt="UPI payment QR code" className="w-44 h-44 rounded-2xl bg-white p-2 shadow-lg" />
-                )}
-                <div className="flex items-center justify-center flex-wrap gap-2">
-                  <span className="text-xs font-bold text-slate-800 dark:text-white/90">{settings.upiId.trim()}</span>
-                  <LiquidCopy value={settings.upiId.trim()} label="Copy UPI ID" />
-                </div>
-                {upiAdvisory && (
-                  <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-500/12 border border-amber-400/35 rounded-2xl px-3 py-2">
-                    {upiAdvisory}
-                  </p>
-                )}
-              </>
-            )}
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] text-slate-600 dark:text-white/65">Ref: {createdBooking.id}</span>
-              <LiquidCopy value={createdBooking.id} label="Copy ID" />
-            </div>
-          </GlassPanel>
-
-          <GlassButton
-            fullWidth
-            disabled={!upiLink || Boolean(upiError)}
-            onClick={handleOpenUpiApp}
-          >
-            <ArrowSquareOut size={18} weight="duotone" />
-            Pay via UPI · {formatINR(createdBooking.amount)}
-          </GlassButton>
-
-          <UpiAppPicker
-            upiLink={upiLink}
-            bookingId={createdBooking.id}
-            amount={createdBooking.amount}
-            disabled={!upiLink || Boolean(upiError)}
-            disabledReason={upiError}
-            outcome={upiOutcome}
-            selectedAppLabel={upiAppLabel}
-            onOutcomeChange={(next, label) => {
-              setUpiOutcome(next);
-              if (label) setUpiAppLabel(label);
-            }}
-            onFocusProof={() => {
-              utrInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-              utrInputRef.current?.focus();
-            }}
-            showToast={showToast}
-          />
-
-          <div className="flex flex-col gap-2.5 pt-2 border-t border-white/15">
-            <p className="text-xs font-bold text-slate-700 dark:text-white/80">
-              After paying via GPay, PhonePe, Paytm or another UPI app, enter your 12-digit UTR and upload your payment screenshot:
-            </p>
-            <input
-              ref={utrInputRef}
-              type="text"
-              inputMode="numeric"
-              maxLength={12}
-              value={utr}
-              onChange={(e) => setUtr(e.target.value.replace(/\D/g, '').slice(0, 12))}
-              placeholder="12-digit UTR / transaction reference (required)"
-              className="h-12 rounded-2xl liquid-glass px-4 text-sm tabular-nums text-slate-900 dark:text-white outline-none"
-            />
-            <label className="h-12 rounded-2xl liquid-glass px-4 flex items-center justify-between text-xs font-bold text-slate-800 dark:text-white cursor-pointer">
-              <span className="flex items-center gap-2 truncate">
-                <UploadSimple size={18} weight="duotone" />
-                {screenshotFile
-                  ? `${screenshotFile.name} (${Math.max(1, Math.round(screenshotFile.size / 1024))} KB)`
-                  : 'Upload payment screenshot (JPG, PNG or PDF)'}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start pb-2">
+          <div className="lg:col-span-5 flex flex-col gap-4">
+            <GlassPanel strong className="p-5 text-center flex flex-col items-center gap-3">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/20 border border-amber-400/50 text-[11px] font-extrabold text-amber-800 dark:text-amber-200 uppercase tracking-wider">
+                {proofSubmitted ? 'Status: PENDING Admin verification' : 'Awaiting UPI Payment'}
               </span>
+              <p className="text-3xl font-extrabold font-dot text-slate-900 dark:text-white tabular-nums">
+                {formatINR(createdBooking.amount)}
+              </p>
+              <p className="text-[11px] font-semibold text-slate-600 dark:text-white/70 tabular-nums">
+                {formatINR(createdBooking.hourlyRate)}/hr × {createdBooking.durationHours} hr (Fee {formatINR(createdBooking.platformFee)} · Partner {formatINR(createdBooking.partnerEarning)})
+              </p>
+              {upiError ? (
+                <p className="text-xs font-bold text-rose-600 dark:text-rose-300 bg-rose-500/15 border border-rose-400/40 rounded-2xl p-3">
+                  {upiError}
+                </p>
+              ) : (
+                <>
+                  {qrDataUrl && (
+                    <img src={qrDataUrl} alt="UPI payment QR code" className="w-44 h-44 rounded-2xl bg-white p-2 shadow-lg" />
+                  )}
+                  <div className="w-full flex items-center justify-center flex-wrap gap-2">
+                    <span className="text-xs font-bold text-slate-800 dark:text-white/90 break-all">{settings.upiId.trim()}</span>
+                    <LiquidCopy value={settings.upiId.trim()} label="Copy UPI ID" />
+                  </div>
+                  {upiAdvisory && (
+                    <p className="text-[11px] font-semibold text-slate-700 dark:text-white/80 bg-white/30 dark:bg-white/10 border border-white/30 rounded-2xl px-3 py-2">
+                      {upiAdvisory}
+                    </p>
+                  )}
+                </>
+              )}
+            </GlassPanel>
+          </div>
+
+          <div className="lg:col-span-7 flex flex-col gap-4">
+            <GlassPanel strong className="p-4 border border-cyan-400/35 bg-cyan-500/10 text-left">
+              <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white leading-relaxed">
+                Please open your UPI app, scan the QR code and complete your payment. After successful payment, submit your payment proof for Admin verification.
+              </p>
+            </GlassPanel>
+
+            <GlassPanel strong className="p-4 sm:p-5 flex flex-col gap-3">
+              <p className="text-xs font-bold text-slate-700 dark:text-white/80">
+                Enter your 12-digit UTR / transaction ID and upload your payment screenshot:
+              </p>
               <input
-                type="file"
-                accept={PROOF_ACCEPT_ATTR}
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0] || null;
-                  if (!f) { setScreenshotFile(null); return; }
-                  const v = validateProofFile(f);
-                  if (!v.ok) {
-                    showToast(v.error || 'Only JPG, PNG, or PDF files are allowed.', 'error');
-                    e.target.value = '';
-                    return;
-                  }
-                  setScreenshotFile(f);
-                  showToast('Payment screenshot attached.', 'info');
-                }}
+                ref={utrInputRef}
+                type="text"
+                inputMode="numeric"
+                maxLength={12}
+                disabled={proofSubmitted}
+                value={utr}
+                onChange={(e) => setUtr(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                placeholder="12-digit UTR / transaction reference (required)"
+                className="h-12 rounded-2xl liquid-glass px-4 text-sm tabular-nums text-slate-900 dark:text-white outline-none disabled:opacity-60"
               />
-            </label>
-            <GlassButton
-              fullWidth
-              asyncState={payState}
-              successLabel="Proof submitted!"
-              onClick={handleSubmitPayment}
-            >
-              Submit payment proof
-            </GlassButton>
-            <p className="text-[11px] text-center text-slate-600 dark:text-white/65">
-              Status stays Pending / Under Admin Review until Admin approves your payment.
-            </p>
+              <label className={`h-12 rounded-2xl liquid-glass px-4 flex items-center justify-between text-xs font-bold text-slate-800 dark:text-white ${proofSubmitted ? 'opacity-60 pointer-events-none' : 'cursor-pointer'}`}>
+                <span className="flex items-center gap-2 truncate">
+                  <UploadSimple size={18} weight="duotone" />
+                  {screenshotFile
+                    ? `${screenshotFile.name} (${Math.max(1, Math.round(screenshotFile.size / 1024))} KB)`
+                    : 'Upload payment screenshot (JPG, PNG or PDF)'}
+                </span>
+                <input
+                  type="file"
+                  accept={PROOF_ACCEPT_ATTR}
+                  disabled={proofSubmitted}
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] || null;
+                    if (!f) { setScreenshotFile(null); return; }
+                    const v = validateProofFile(f);
+                    if (!v.ok) {
+                      showToast(v.error || 'Only JPG, PNG, or PDF files are allowed.', 'error');
+                      e.target.value = '';
+                      return;
+                    }
+                    setScreenshotFile(f);
+                    showToast('Payment screenshot attached.', 'info');
+                  }}
+                />
+              </label>
+            </GlassPanel>
           </div>
         </div>
       )}
-    </BottomSheet>
+        </motion.div>
+      </AnimatePresence>
+    </FullScreenPage>
   );
 };
 
@@ -1637,10 +1765,12 @@ export const HomePage: React.FC<DiscoveryProps> = ({
   showToast,
   reduceEffects,
   onGoToBookings,
+  onModalVisibilityChange,
 }) => {
   const [activityFilter, setActivityFilter] = useState<ActivityId>('coffee');
   const [citySheetOpen, setCitySheetOpen] = useState(false);
   const [selectedPartner, setSelectedPartner] = useState<PartnerListing | null>(null);
+  const [sheetOverlayKind, setSheetOverlayKind] = useState<FloatingSosOverlayKind>('none');
   const { partners, loading, error } = useApprovedPartners(selectedDistrict, selectedCity);
   const { matched: smartMatches } = useSmartMatchedPartners(
     userProfile,
@@ -1648,6 +1778,17 @@ export const HomePage: React.FC<DiscoveryProps> = ({
     selectedCity,
     activityFilter
   );
+
+  useEffect(() => {
+    if (!onModalVisibilityChange) return;
+    if (selectedPartner) {
+      onModalVisibilityChange(sheetOverlayKind === 'none' ? 'partner_profile' : sheetOverlayKind);
+    } else if (citySheetOpen) {
+      onModalVisibilityChange('other_modal');
+    } else {
+      onModalVisibilityChange('none');
+    }
+  }, [selectedPartner, sheetOverlayKind, citySheetOpen, onModalVisibilityChange]);
 
   const matchByUid = useMemo(() => {
     const map = new Map<string, PartnerMatchResult>();
@@ -1799,11 +1940,33 @@ export const HomePage: React.FC<DiscoveryProps> = ({
               Matched by location, interests &amp; rating
             </span>
           </div>
-          <div className="flex gap-3 overflow-x-auto pb-1 no-scrollbar">
+          <motion.div
+            key={`smart-${selectedDistrict}-${selectedCity}-${activityFilter}`}
+            initial="hidden"
+            animate="show"
+            variants={{
+              hidden: {},
+              show: {
+                transition: {
+                  staggerChildren: reduceEffects || isOsReduced ? 0 : 0.055,
+                },
+              },
+            }}
+            className="flex gap-3 overflow-x-auto pb-1 no-scrollbar"
+          >
             {topRecommended.map(({ partner, match }) => (
-              <button
+              <motion.button
                 key={partner.uid}
                 type="button"
+                variants={{
+                  hidden: isOsReduced ? { opacity: 0 } : { opacity: 0, y: reduceEffects ? 0 : 10, scale: 0.97 },
+                  show: {
+                    opacity: 1,
+                    y: 0,
+                    scale: 1,
+                    transition: { duration: reduceEffects || isOsReduced ? 0.16 : 0.28, ease: [0.22, 1, 0.36, 1] },
+                  },
+                }}
                 onClick={() => setSelectedPartner(partner)}
                 className="shrink-0 w-64 text-left rounded-[26px] liquid-glass liquid-rim p-3.5 flex flex-col gap-2 hover:bg-white/25 dark:hover:bg-white/10 transition cursor-pointer glass-focus"
               >
@@ -1844,9 +2007,9 @@ export const HomePage: React.FC<DiscoveryProps> = ({
                     {formatINR(partner.hourlyRate)}/hr · Book →
                   </span>
                 </div>
-              </button>
+              </motion.button>
             ))}
-          </div>
+          </motion.div>
         </div>
       )}
 
@@ -1963,6 +2126,7 @@ export const HomePage: React.FC<DiscoveryProps> = ({
         settings={settings}
         showToast={showToast}
         onGoToBookings={onGoToBookings}
+        onStepOverlayKindChange={setSheetOverlayKind}
       />
     </div>
   );
@@ -1977,6 +2141,7 @@ export const SearchPage: React.FC<DiscoveryProps> = ({
   showToast,
   reduceEffects,
   onGoToBookings,
+  onModalVisibilityChange,
 }) => {
   const [queryText, setQueryText] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -1985,6 +2150,7 @@ export const SearchPage: React.FC<DiscoveryProps> = ({
   const [sortBy, setSortBy] = useState<'match' | 'rating' | 'price'>('match');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [selectedPartner, setSelectedPartner] = useState<PartnerListing | null>(null);
+  const [sheetOverlayKind, setSheetOverlayKind] = useState<FloatingSosOverlayKind>('none');
   const { partners, loading } = useApprovedPartners(selectedDistrict, selectedCity);
   const { matched: smartMatches } = useSmartMatchedPartners(
     userProfile,
@@ -1993,6 +2159,20 @@ export const SearchPage: React.FC<DiscoveryProps> = ({
     selectedActivity,
     maxPrice
   );
+  const isOsReduced =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+
+  useEffect(() => {
+    if (!onModalVisibilityChange) return;
+    if (selectedPartner) {
+      onModalVisibilityChange(sheetOverlayKind === 'none' ? 'partner_profile' : sheetOverlayKind);
+    } else if (filtersOpen) {
+      onModalVisibilityChange('other_modal');
+    } else {
+      onModalVisibilityChange('none');
+    }
+  }, [selectedPartner, sheetOverlayKind, filtersOpen, onModalVisibilityChange]);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedQuery(queryText.trim().toLowerCase()), 220);
@@ -2092,17 +2272,42 @@ export const SearchPage: React.FC<DiscoveryProps> = ({
           }
         />
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+        <motion.div
+          key={`${selectedDistrict}-${selectedCity}-${selectedActivity}-${sortBy}-${debouncedQuery}`}
+          initial="hidden"
+          animate="show"
+          variants={{
+            hidden: {},
+            show: {
+              transition: {
+                staggerChildren: reduceEffects || isOsReduced ? 0 : 0.055,
+              },
+            },
+          }}
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"
+        >
           {results.map((p) => (
-            <PartnerCard
+            <motion.div
               key={p.uid}
-              partner={p}
-              onSelect={setSelectedPartner}
-              reduceEffects={reduceEffects}
-              matchInfo={matchByUid.get(p.uid)}
-            />
+              variants={{
+                hidden: isOsReduced ? { opacity: 0 } : { opacity: 0, y: reduceEffects ? 0 : 14, scale: reduceEffects ? 0.98 : 0.97 },
+                show: {
+                  opacity: 1,
+                  y: 0,
+                  scale: 1,
+                  transition: { duration: reduceEffects || isOsReduced ? 0.18 : 0.3, ease: [0.22, 1, 0.36, 1] },
+                },
+              }}
+            >
+              <PartnerCard
+                partner={p}
+                onSelect={setSelectedPartner}
+                reduceEffects={reduceEffects}
+                matchInfo={matchByUid.get(p.uid)}
+              />
+            </motion.div>
           ))}
-        </div>
+        </motion.div>
       )}
 
       <BottomSheet open={filtersOpen} onClose={() => setFiltersOpen(false)} title="Filters & City">
@@ -2146,6 +2351,7 @@ export const SearchPage: React.FC<DiscoveryProps> = ({
         settings={settings}
         showToast={showToast}
         onGoToBookings={onGoToBookings}
+        onStepOverlayKindChange={setSheetOverlayKind}
       />
     </div>
   );

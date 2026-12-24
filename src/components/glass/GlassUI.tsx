@@ -1,8 +1,9 @@
 import React, { useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion, AnimatePresence, useDragControls } from 'framer-motion';
 import {
   SealCheck,
   X,
+  ArrowLeft,
   CheckCircle,
   WarningCircle,
   Info,
@@ -15,6 +16,7 @@ import {
 } from '@phosphor-icons/react';
 import { TICKER_ITEMS } from '../../constants/config';
 import { isInsideIframe } from '../../utils/media';
+import { computeVisualViewportFrame } from '../../utils/logic';
 import {
   blockedPermissionHint,
   requestGeoPermission,
@@ -61,7 +63,7 @@ export const StatusLabel: React.FC<{
     info: 'text-sky-700 dark:text-sky-300',
   };
   return (
-    <span className={`text-xs font-bold tracking-tight whitespace-nowrap ${toneClasses[tone]}`}>
+    <span className={`text-xs font-bold tracking-tight whitespace-nowrap max-w-full truncate ${toneClasses[tone]}`}>
       {status}
     </span>
   );
@@ -149,29 +151,37 @@ export const BottomSheet: React.FC<{
   open: boolean;
   onClose: () => void;
   title: string;
+  footer?: React.ReactNode;
+  bodyRef?: React.RefObject<HTMLDivElement | null>;
   children: React.ReactNode;
-}> = ({ open, onClose, title, children }) => {
+}> = ({ open, onClose, title, footer, bodyRef, children }) => {
   const isDesktop = useIsDesktopSheet();
   const reduced = usePrefersReducedEffects();
+  const dragControls = useDragControls();
 
   useEffect(() => {
     if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKey);
+    };
   }, [open, onClose]);
 
   const springTransition = reduced
     ? { duration: 0.14 }
-    : { type: 'spring' as const, stiffness: 380, damping: 32, mass: 0.85 };
+    : { type: 'spring' as const, stiffness: 320, damping: 32, mass: 0.9 };
 
   const sheetInitial = reduced
     ? { opacity: 0 }
     : isDesktop
-    ? { opacity: 0, scale: 0.94, y: 18 }
-    : { y: '100%', opacity: 0.85 };
+    ? { opacity: 0, scale: 0.96, y: 28 }
+    : { y: '100%', opacity: 0 };
 
   const sheetAnimate = reduced
     ? { opacity: 1 }
@@ -180,18 +190,18 @@ export const BottomSheet: React.FC<{
   const sheetExit = reduced
     ? { opacity: 0 }
     : isDesktop
-    ? { opacity: 0, scale: 0.95, y: 14 }
-    : { y: '100%', opacity: 0.7 };
+    ? { opacity: 0, scale: 0.96, y: 22 }
+    : { y: '100%', opacity: 0 };
 
   return (
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4">
+        <div className="fixed inset-0 z-[60] flex items-end justify-center pt-[max(12px,env(safe-area-inset-top,12px))] px-0 pb-0 sm:items-center sm:p-4">
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: reduced ? 0.12 : 0.22 }}
+            transition={{ duration: reduced ? 0.12 : 0.26, ease: [0.22, 1, 0.36, 1] }}
             onClick={onClose}
             className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm"
           />
@@ -199,37 +209,247 @@ export const BottomSheet: React.FC<{
             role="dialog"
             aria-modal="true"
             aria-label={title}
+            data-testid="bottom-sheet-dialog"
             initial={sheetInitial}
             animate={sheetAnimate}
             exit={sheetExit}
             transition={springTransition}
             drag={isDesktop || reduced ? false : 'y'}
+            dragControls={dragControls}
+            dragListener={false}
             dragConstraints={{ top: 0, bottom: 200 }}
-            dragElastic={0.16}
+            dragElastic={0.14}
             onDragEnd={(_e, info) => {
               if (info.offset.y > 110 || info.velocity.y > 500) onClose();
             }}
-            className="relative z-10 w-full max-w-xl max-h-[90vh] flex flex-col liquid-glass-strong liquid-rim rounded-t-[34px] sm:rounded-[34px] overflow-hidden shadow-[0_28px_72px_-16px_rgba(15,23,42,0.55)]"
+            className="relative z-10 w-full max-w-xl max-h-[calc(92dvh-env(safe-area-inset-top,0px))] sm:max-h-[86dvh] flex flex-col liquid-glass-strong liquid-rim rounded-t-[30px] sm:rounded-[34px] overflow-hidden shadow-[0_28px_72px_-16px_rgba(15,23,42,0.55)]"
           >
-            <div className="pt-3 pb-2 flex flex-col items-center shrink-0">
+            <div
+              onPointerDown={(e) => {
+                if (!isDesktop && !reduced) dragControls.start(e);
+              }}
+              className="pt-3 pb-2.5 flex flex-col items-center shrink-0 touch-none select-none border-b border-white/15"
+            >
               <div className="w-11 h-1.5 rounded-full bg-slate-400/60 dark:bg-white/30 mb-2 sm:hidden" />
-              <div className="w-full px-5 flex items-center justify-between">
-                <h2 className="text-lg font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
+              <div className="w-full px-4 sm:px-5 flex items-center justify-between gap-2">
+                <h2 className="min-w-0 flex-1 text-base sm:text-lg font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
                   {title}
                 </h2>
                 <button
                   type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
                   onClick={onClose}
                   aria-label="Close sheet"
-                  className="w-11 h-11 rounded-full liquid-glass flex items-center justify-center text-slate-800 dark:text-white glass-focus cursor-pointer"
+                  className="w-11 h-11 min-w-[44px] min-h-[44px] shrink-0 rounded-full liquid-glass flex items-center justify-center text-slate-800 dark:text-white glass-focus cursor-pointer active:scale-95 transition-transform"
                 >
                   <X size={18} weight="bold" />
                 </button>
               </div>
             </div>
-            <div className="px-5 pb-8 pt-2 overflow-y-auto flex-1">{children}</div>
+            <div
+              ref={bodyRef}
+              className={`px-4 sm:px-5 pt-3 overflow-y-auto overscroll-contain flex-1 min-h-0 ${
+                footer ? 'pb-4' : 'pb-[calc(24px+env(safe-area-inset-bottom,0px))]'
+              }`}
+            >
+              {children}
+            </div>
+            {footer && (
+              <div
+                data-sos-avoid="bottom-bar"
+                className="shrink-0 px-4 sm:px-5 pt-3 pb-[calc(14px+env(safe-area-inset-bottom,0px))] border-t border-white/25 dark:border-white/15 bg-white/75 dark:bg-slate-950/75 backdrop-blur-xl z-20"
+              >
+                {footer}
+              </div>
+            )}
           </motion.div>
         </div>
+      )}
+    </AnimatePresence>
+  );
+};
+
+export const FullScreenPage: React.FC<{
+  open: boolean;
+  onClose: () => void;
+  onBack?: () => void;
+  backLabel?: string;
+  closeLabel?: string;
+  title: string;
+  subtitle?: string;
+  footer?: React.ReactNode;
+  bodyRef?: React.RefObject<HTMLDivElement | null>;
+  testId?: string;
+  children: React.ReactNode;
+}> = ({
+  open,
+  onClose,
+  onBack,
+  backLabel = 'Go back',
+  closeLabel = 'Close page',
+  title,
+  subtitle,
+  footer,
+  bodyRef,
+  testId = 'fullscreen-page',
+  children,
+}) => {
+  const reduced = usePrefersReducedEffects();
+  const [viewportFrame, setViewportFrame] = React.useState(() =>
+    computeVisualViewportFrame({
+      windowHeight: typeof window !== 'undefined' ? window.innerHeight : 844,
+      visualHeight: typeof window !== 'undefined' ? window.visualViewport?.height : null,
+      visualOffsetTop: typeof window !== 'undefined' ? window.visualViewport?.offsetTop : 0,
+    })
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const syncViewport = () => {
+      setViewportFrame(
+        computeVisualViewportFrame({
+          windowHeight: window.innerHeight,
+          visualHeight: window.visualViewport?.height ?? null,
+          visualOffsetTop: window.visualViewport?.offsetTop ?? 0,
+        })
+      );
+    };
+    syncViewport();
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', syncViewport);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', syncViewport);
+    vv?.addEventListener('scroll', syncViewport);
+
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('scroll', syncViewport);
+    };
+  }, [open, onClose]);
+
+  const handleFocusCapture = (e: React.FocusEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const tag = target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      window.setTimeout(() => {
+        try {
+          target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+        } catch {
+          // ignore
+        }
+      }, 240);
+    }
+  };
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-label={title}
+          data-testid={testId}
+          initial={reduced ? { opacity: 0 } : { opacity: 0, y: 40 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={reduced ? { opacity: 0 } : { opacity: 0, y: 32 }}
+          transition={{ duration: reduced ? 0.14 : 0.32, ease: [0.22, 1, 0.36, 1] }}
+          style={
+            viewportFrame.heightPx
+              ? {
+                  height: `${viewportFrame.heightPx}px`,
+                  maxHeight: `${viewportFrame.heightPx}px`,
+                  top: `${viewportFrame.topPx}px`,
+                }
+              : undefined
+          }
+          className="fixed inset-x-0 top-0 z-[65] w-full h-[100dvh] max-h-[100dvh] min-h-0 flex flex-col overflow-hidden"
+        >
+          {/* Full-screen VeloPal adaptive Liquid Glass background covering tabs & discovery underneath */}
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 -z-10 bg-gradient-to-br from-sky-100 via-violet-50 to-orange-50 dark:from-[#040717] dark:via-[#0b0e2e] dark:to-[#130829]"
+          />
+          <div
+            aria-hidden="true"
+            className="absolute -top-24 -left-24 w-80 h-80 rounded-full blur-[90px] opacity-65 dark:opacity-45 bg-gradient-to-br from-sky-300 via-indigo-200 to-transparent dark:from-blue-700 dark:via-indigo-600 dark:to-transparent pointer-events-none -z-10"
+          />
+          <div
+            aria-hidden="true"
+            className="absolute bottom-0 -right-24 w-80 h-80 rounded-full blur-[96px] opacity-55 dark:opacity-35 bg-gradient-to-tl from-fuchsia-200 via-pink-200 to-transparent dark:from-fuchsia-700 dark:via-purple-700 dark:to-transparent pointer-events-none -z-10"
+          />
+
+          {/* Compact sticky full-screen header */}
+          <header className="shrink-0 z-20 pt-[max(10px,env(safe-area-inset-top,10px))] pb-2 px-3 sm:px-6">
+            <div className="max-w-5xl mx-auto w-full min-h-[48px] px-2 py-1 rounded-full liquid-glass-strong liquid-rim flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={onBack || onClose}
+                aria-label={backLabel}
+                data-testid={`${testId}-back`}
+                className="w-11 h-11 min-w-[44px] min-h-[44px] shrink-0 rounded-full bg-white/45 dark:bg-white/10 border border-white/55 dark:border-white/20 flex items-center justify-center text-slate-900 dark:text-white glass-focus cursor-pointer active:scale-95 transition-transform"
+              >
+                <ArrowLeft size={19} weight="bold" />
+              </button>
+
+              <div className="min-w-0 flex-1 px-1 text-left">
+                <h2 className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900 dark:text-white truncate leading-tight">
+                  {title}
+                </h2>
+                {subtitle && (
+                  <p className="text-[11px] font-semibold text-slate-600 dark:text-white/70 truncate leading-tight">
+                    {subtitle}
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label={closeLabel}
+                data-testid={`${testId}-close`}
+                className="w-11 h-11 min-w-[44px] min-h-[44px] shrink-0 rounded-full liquid-glass flex items-center justify-center text-slate-800 dark:text-white glass-focus cursor-pointer active:scale-95 transition-transform"
+              >
+                <X size={18} weight="bold" />
+              </button>
+            </div>
+          </header>
+
+          {/* Smooth vertical scrollable main area */}
+          <div
+            ref={bodyRef}
+            onFocusCapture={handleFocusCapture}
+            className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain"
+          >
+            <div
+              className={`max-w-5xl mx-auto w-full px-4 sm:px-6 pt-2 ${
+                footer ? 'pb-6' : 'pb-[calc(28px+env(safe-area-inset-bottom,0px))]'
+              }`}
+            >
+              {children}
+            </div>
+          </div>
+
+          {/* Sticky bottom action bar (remains visible above mobile nav & soft keyboards) */}
+          {footer && (
+            <div
+              data-sos-avoid="bottom-bar"
+              className="shrink-0 z-20 px-4 sm:px-6 pt-2.5 pb-[calc(12px+env(safe-area-inset-bottom,0px))] border-t border-white/30 dark:border-white/15 bg-white/72 dark:bg-slate-950/78 backdrop-blur-xl"
+            >
+              <div className="max-w-5xl mx-auto w-full">{footer}</div>
+            </div>
+          )}
+        </motion.div>
       )}
     </AnimatePresence>
   );
@@ -259,12 +479,12 @@ export const ToastBanner: React.FC<{
         transition={{ type: 'spring', stiffness: 420, damping: 30, mass: 0.8 }}
         className="fixed top-[72px] left-1/2 -translate-x-1/2 z-[70] w-[calc(100%-32px)] max-w-md"
       >
-        <div className="liquid-glass-strong liquid-rim rounded-full px-4 py-2.5 flex items-center justify-between gap-3 shadow-2xl">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="liquid-glass-strong liquid-rim rounded-[24px] sm:rounded-full px-4 py-2.5 flex items-center justify-between gap-3 shadow-2xl">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             {toast.tone === 'success' && <CheckCircle size={20} weight="duotone" className="text-emerald-500 shrink-0" />}
             {toast.tone === 'error' && <WarningCircle size={20} weight="duotone" className="text-rose-500 shrink-0" />}
             {toast.tone === 'info' && <Info size={20} weight="duotone" className="text-sky-500 shrink-0" />}
-            <span className="text-xs font-bold text-slate-900 dark:text-white truncate">{toast.message}</span>
+            <span className="text-xs font-bold text-slate-900 dark:text-white line-clamp-2 sm:truncate">{toast.message}</span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             {toast.actionLabel && toast.onAction && (

@@ -1,13 +1,15 @@
 import { onDocumentCreated, onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { initializeApp } from 'firebase-admin/app';
-import { FieldValue, getFirestore } from 'firebase-admin/firestore';
+import { getAuth } from 'firebase-admin/auth';
+import { FieldValue, getFirestore, type DocumentReference } from 'firebase-admin/firestore';
 import { getMessaging } from 'firebase-admin/messaging';
 
 initializeApp();
 
 const db = getFirestore();
 const messaging = getMessaging();
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'tamiltamilselvan301@gmail.com').trim().toLowerCase();
 
 // Full 38 Tamil Nadu district coordinates (includes Villupuram and every supported district)
 const TN_DISTRICT_COORDS: Record<string, { lat: number; lng: number }> = {
@@ -1573,6 +1575,244 @@ export const onReviewCreatedAggregate = onDocumentCreated('reviews/{reviewId}', 
     )
     .catch(() => undefined);
 });
+
+// ---------- 8. Emergency SOS High-Priority Push & 20s x 30 Repeat Scheduler ----------
+
+const SOS_PUSH_INTERVAL_MS = 20_000;
+const SOS_PUSH_MAX_ATTEMPTS = 30;
+const SOS_TRIGGER_LOOP_LIMIT = 20;
+
+interface AdminTokenEntry {
+  ref: DocumentReference;
+  token: string;
+}
+
+async function resolveAdminTokenEntries(): Promise<AdminTokenEntry[]> {
+  const adminUids = new Set<string>();
+  try {
+    const authUser = await getAuth().getUserByEmail(ADMIN_EMAIL);
+    if (authUser?.uid) adminUids.add(authUser.uid);
+  } catch {
+    // fallback to private profile lookup if user record lookup fails
+  }
+
+  try {
+    const privSnap = await db.collectionGroup('private').where('email', '==', ADMIN_EMAIL).get();
+    privSnap.docs.forEach((d) => {
+      const uid = d.ref.parent.parent?.id;
+      if (uid) adminUids.add(uid);
+    });
+  } catch {
+    // ignore if collectionGroup index is not deployed yet
+  }
+
+  const seenTokens = new Set<string>();
+  const entries: AdminTokenEntry[] = [];
+  for (const uid of adminUids) {
+    const devicesSnap = await db.collection(`users/${uid}/devices`).get().catch(() => null);
+    if (!devicesSnap) continue;
+    for (const d of devicesSnap.docs) {
+      const token = String(d.data().token || '').trim();
+      if (!token || seenTokens.has(token)) continue;
+      seenTokens.add(token);
+      entries.push({ ref: d.ref, token });
+    }
+  }
+  return entries;
+}
+
+function buildSosMulticastCopy(
+  alertId: string,
+  data: Record<string, unknown>,
+  attempt: number
+): { title: string; body: string; tag: string; url: string } {
+  const safeName = sanitizePushText(String(data.name || 'VeloPal Member')) || 'VeloPal Member';
+  const loc = sanitizePushText(String(data.city || data.district || ''));
+  const roleLabel = String(data.role || 'customer') === 'partner' ? 'Partner' : 'Customer';
+  const suffix = attempt > 1 ? ` (Alert #${attempt})` : '';
+  const body = loc
+    ? `${safeName} (${roleLabel}) in ${loc} triggered SOS! Tap to respond${suffix}.`
+    : `${safeName} (${roleLabel}) triggered SOS! Tap to respond${suffix}.`;
+  return {
+    title: 'SOS EMERGENCY',
+    body: sanitizePushText(body),
+    tag: `vp-sos-${alertId}`,
+    url: `/?notif=admin_sos_reports&alertId=${encodeURIComponent(alertId)}`,
+  };
+}
+
+async function sendSosMulticastToAdmins(
+  alertId: string,
+  data: Record<string, unknown>,
+  attempt: number
+): Promise<boolean> {
+  const tokenEntries = await resolveAdminTokenEntries();
+  if (tokenEntries.length === 0) return false;
+
+  const copy = buildSosMulticastCopy(alertId, data, attempt);
+  const response = await messaging.sendEachForMulticast({
+    tokens: tokenEntries.map((e) => e.token),
+    notification: {
+      title: copy.title,
+      body: copy.body,
+    },
+    data: {
+      type: 'sos',
+      targetScreen: 'admin_sos_reports',
+      targetId: alertId,
+      alertId,
+      attempt: String(attempt),
+      url: copy.url,
+    },
+    android: {
+      priority: 'high',
+      ttl: SOS_PUSH_INTERVAL_MS,
+    },
+    apns: {
+      headers: {
+        'apns-priority': '10',
+      },
+      payload: {
+        aps: {
+          sound: 'default',
+          contentAvailable: true,
+        },
+      },
+    },
+    webpush: {
+      headers: {
+        Urgency: 'high',
+        TTL: '20',
+      },
+      fcmOptions: {
+        link: copy.url,
+      },
+      notification: {
+        title: copy.title,
+        body: copy.body,
+        icon: '/icons/icon-192.png',
+        badge: '/icons/badge-96.png',
+        tag: copy.tag,
+        renotify: true,
+        requireInteraction: true,
+        vibrate: [400, 100, 400, 100, 500, 100, 400],
+      },
+    },
+  });
+
+  const invalidCodes = new Set([
+    'messaging/invalid-registration-token',
+    'messaging/registration-token-not-registered',
+  ]);
+  const cleanup: Promise<unknown>[] = [];
+  response.responses.forEach((res, idx) => {
+    if (!res.success && invalidCodes.has(res.error?.code || '')) {
+      cleanup.push(tokenEntries[idx].ref.delete().catch(() => undefined));
+    }
+  });
+  if (cleanup.length > 0) await Promise.all(cleanup);
+  return response.successCount > 0;
+}
+
+const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export const onSosAlertCreatedPush = onDocumentCreated(
+  {
+    document: 'sos_alerts/{alertId}',
+    timeoutSeconds: 540,
+  },
+  async (event) => {
+    const initialData = event.data?.data() as Record<string, unknown> | undefined;
+    if (!initialData) return;
+    if (String(initialData.status || 'active') !== 'active') return;
+
+    const alertId = event.params.alertId;
+    const alertRef = db.doc(`sos_alerts/${alertId}`);
+
+    await sendSosMulticastToAdmins(alertId, initialData, 1);
+    await alertRef
+      .set(
+        {
+          pushAttemptCount: 1,
+          lastPushAtMs: Date.now(),
+        },
+        { merge: true }
+      )
+      .catch(() => undefined);
+
+    for (let attempt = 2; attempt <= SOS_TRIGGER_LOOP_LIMIT; attempt++) {
+      await sleepMs(SOS_PUSH_INTERVAL_MS);
+      const freshSnap = await alertRef.get().catch(() => null);
+      if (!freshSnap?.exists) break;
+      const fresh = freshSnap.data() as Record<string, unknown>;
+      if (String(fresh.status || '') !== 'active') break;
+      const currentCount = Number(fresh.pushAttemptCount || 0);
+      if (currentCount >= SOS_PUSH_MAX_ATTEMPTS) break;
+
+      await sendSosMulticastToAdmins(alertId, fresh, currentCount + 1);
+      await alertRef
+        .set(
+          {
+            pushAttemptCount: currentCount + 1,
+            lastPushAtMs: Date.now(),
+          },
+          { merge: true }
+        )
+        .catch(() => undefined);
+    }
+  }
+);
+
+export const repeatUnacknowledgedSosPush = onSchedule(
+  {
+    schedule: 'every 1 minutes',
+    timeoutSeconds: 120,
+  },
+  async () => {
+    const processTick = async () => {
+      const snap = await db
+        .collection('sos_alerts')
+        .where('status', '==', 'active')
+        .limit(20)
+        .get()
+        .catch(() => null);
+      if (!snap || snap.empty) return;
+
+      const now = Date.now();
+      const tasks: Promise<unknown>[] = [];
+      for (const docSnap of snap.docs) {
+        const d = docSnap.data() as Record<string, unknown>;
+        const attempts = Number(d.pushAttemptCount || 0);
+        const lastMs = Number(d.lastPushAtMs || 0);
+        if (attempts >= SOS_PUSH_MAX_ATTEMPTS) continue;
+        if (now - lastMs < SOS_PUSH_INTERVAL_MS - 1500) continue;
+
+        const nextAttempt = attempts + 1;
+        tasks.push(
+          sendSosMulticastToAdmins(docSnap.id, d, nextAttempt).then(() =>
+            docSnap.ref
+              .set(
+                {
+                  pushAttemptCount: nextAttempt,
+                  lastPushAtMs: Date.now(),
+                },
+                { merge: true }
+              )
+              .catch(() => undefined)
+          )
+        );
+      }
+      await Promise.all(tasks);
+    };
+
+    await processTick();
+    await sleepMs(SOS_PUSH_INTERVAL_MS);
+    await processTick();
+    await sleepMs(SOS_PUSH_INTERVAL_MS);
+    await processTick();
+  }
+);
+
 
 
 

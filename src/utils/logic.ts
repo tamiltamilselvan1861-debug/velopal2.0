@@ -3,11 +3,15 @@ import { getDistrictCoords } from '../constants/tamilNadu';
 import type {
   BookingStatus,
   BookingTrackerStage,
+  CommunityPost,
   EmergencyContact,
   NameMatchLevel,
   PartnerListing,
   PaymentDisplayCode,
+  PaymentProviderId,
   PaymentStatus,
+  PostCategory,
+  PostFilterId,
   ReceiverVpaStatus,
   SupportTicketStatus,
   SystemMessageKey,
@@ -302,19 +306,62 @@ const KNOWN_CONSUMER_P2P_HANDLES = new Set([
   'naviaxis',
 ]);
 
+export interface PaymentProviderConfig {
+  id: PaymentProviderId;
+  label: string;
+  supportsManualUpi: boolean;
+  requiresMerchantUpi: boolean;
+  requiresMerchantCode: boolean;
+  description: string;
+}
+
+export const PAYMENT_PROVIDERS: Record<PaymentProviderId, PaymentProviderConfig> = {
+  manual_upi: {
+    id: 'manual_upi',
+    label: 'Manual UPI Transfer & Proof',
+    supportsManualUpi: true,
+    requiresMerchantUpi: false,
+    requiresMerchantCode: false,
+    description:
+      'Displays the Admin-configured UPI ID & QR, lets customers enter UTR + upload proof, and keeps status PENDING until Admin independently verifies the transaction.',
+  },
+  merchant_upi_gateway: {
+    id: 'merchant_upi_gateway',
+    label: 'Strict Merchant UPI Gateway',
+    supportsManualUpi: false,
+    requiresMerchantUpi: true,
+    requiresMerchantCode: true,
+    description:
+      'Enforces a verified Merchant UPI VPA and 4-digit NPCI Merchant Category Code (mc). Consumer VPAs are rejected.',
+  },
+};
+
+export function getPaymentProviderConfig(provider?: string | null): PaymentProviderConfig {
+  return provider === 'merchant_upi_gateway'
+    ? PAYMENT_PROVIDERS.merchant_upi_gateway
+    : PAYMENT_PROVIDERS.manual_upi;
+}
+
 export interface ReceiverVpaValidationResult {
   ok: boolean;
   normalized: string;
   handle: string;
   likelyConsumerP2p: boolean;
+  paymentProvider: PaymentProviderId;
   error?: string;
   advisory?: string;
 }
 
 export function validateReceiverVpaDetailed(
   raw: string,
-  options?: { receiverVpaStatus?: ReceiverVpaStatus; vpaLastError?: string; merchantCode?: string }
+  options?: {
+    receiverVpaStatus?: ReceiverVpaStatus;
+    vpaLastError?: string;
+    merchantCode?: string;
+    paymentProvider?: PaymentProviderId;
+  }
 ): ReceiverVpaValidationResult {
+  const providerCfg = getPaymentProviderConfig(options?.paymentProvider);
   const basic = validateMerchantUpiId(raw);
   if (!basic.ok) {
     return {
@@ -322,24 +369,13 @@ export function validateReceiverVpaDetailed(
       normalized: '',
       handle: '',
       likelyConsumerP2p: false,
+      paymentProvider: providerCfg.id,
       error: basic.error,
     };
   }
   const normalized = basic.normalized;
   const handle = (normalized.split('@')[1] || '').toLowerCase();
   const likelyConsumerP2p = KNOWN_CONSUMER_P2P_HANDLES.has(handle);
-
-  if (options?.receiverVpaStatus === 'unsupported') {
-    return {
-      ok: false,
-      normalized,
-      handle,
-      likelyConsumerP2p,
-      error:
-        options.vpaLastError ||
-        'Payment not supported from this receiver VPA. Configure an active merchant UPI ID in Admin Settings.',
-    };
-  }
 
   if (options?.merchantCode) {
     const mcCheck = validateMerchantCode(options.merchantCode);
@@ -349,14 +385,52 @@ export function validateReceiverVpaDetailed(
         normalized,
         handle,
         likelyConsumerP2p,
+        paymentProvider: providerCfg.id,
         error: mcCheck.error,
       };
     }
   }
 
+  if (providerCfg.requiresMerchantUpi) {
+    if (options?.receiverVpaStatus === 'unsupported') {
+      return {
+        ok: false,
+        normalized,
+        handle,
+        likelyConsumerP2p,
+        paymentProvider: providerCfg.id,
+        error:
+          options.vpaLastError ||
+          'Selected payment provider requires an active Merchant UPI ID. Configure a verified merchant VPA in Admin Settings.',
+      };
+    }
+    if (likelyConsumerP2p && options?.receiverVpaStatus !== 'verified_merchant') {
+      return {
+        ok: false,
+        normalized,
+        handle,
+        likelyConsumerP2p,
+        paymentProvider: providerCfg.id,
+        error: `Handle @${handle} is not a verified Merchant VPA. Strict Merchant UPI Gateway does not allow consumer VPAs.`,
+      };
+    }
+    if (providerCfg.requiresMerchantCode && !(options?.merchantCode || '').trim()) {
+      return {
+        ok: false,
+        normalized,
+        handle,
+        likelyConsumerP2p,
+        paymentProvider: providerCfg.id,
+        error: 'Strict Merchant UPI Gateway requires a 4-digit NPCI Merchant Category Code (mc).',
+      };
+    }
+  }
+
   const advisory =
-    likelyConsumerP2p && options?.receiverVpaStatus !== 'verified_merchant'
-      ? `Handle @${handle} is commonly a personal consumer VPA. Google Pay / PhonePe may block web intent links ("Payment not supported from this receiver VPA") unless this VPA is registered as a Merchant UPI ID.`
+    providerCfg.supportsManualUpi && likelyConsumerP2p
+      ? `Manual UPI workflow active (@${handle}): customers can pay via QR, copy UPI ID, or launch UPI apps and submit UTR + proof for Admin verification.`
+      : likelyConsumerP2p && options?.receiverVpaStatus !== 'verified_merchant'
+      ? `Handle @${handle} is commonly a personal consumer VPA.`
       : undefined;
 
   return {
@@ -364,6 +438,7 @@ export function validateReceiverVpaDetailed(
     normalized,
     handle,
     likelyConsumerP2p,
+    paymentProvider: providerCfg.id,
     advisory,
   };
 }
@@ -1004,8 +1079,8 @@ export function getPaymentStatusDisplay(
   if (payStatus === 'pending_verification' || bookStatus === 'payment_pending_verification') {
     return {
       code: 'PAYMENT_VERIFICATION',
-      label: 'Under Admin Review',
-      shortBadge: 'PROOF SUBMITTED',
+      label: 'Pending Admin Verification',
+      shortBadge: 'PENDING',
       tone: 'pending',
     };
   }
@@ -2200,5 +2275,924 @@ export function computePlatformFeeLedger(
     partnerCommissions,
   };
 }
+
+export type AdminBookingFilter = 'all' | 'pending' | 'confirmed' | 'completed' | 'cancelled';
+
+export interface AdminBookingSnapshotEntry {
+  status: BookingStatus | string;
+  trackerStage?: BookingTrackerStage | string;
+}
+
+export interface AdminBookingLike {
+  id: string;
+  customerId?: string;
+  customerName?: string;
+  partnerId?: string;
+  partnerName?: string;
+  activity?: string;
+  date?: string;
+  startTime?: string;
+  durationHours?: number;
+  meetingPlace?: string;
+  city?: string;
+  district?: string;
+  amount?: number;
+  platformFee?: number;
+  partnerEarning?: number;
+  status: BookingStatus | string;
+  paymentStatus?: PaymentStatus | string;
+  trackerStage?: BookingTrackerStage | string;
+  partnerDecision?: string;
+  cancellationReason?: string;
+  cancelledBy?: string;
+  receiptId?: string;
+  onTheWayAt?: number;
+  serviceStartedAt?: number;
+  qrVerifiedAt?: number;
+  completedAt?: number;
+  paidAt?: { toMillis?: () => number } | number | null;
+  refundedAt?: { toMillis?: () => number } | number | null;
+  createdAt?: { toMillis?: () => number } | number | null;
+  updatedAt?: { toMillis?: () => number } | number | null;
+}
+
+export function extractTimestampMs(value?: { toMillis?: () => number } | number | null): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (value && typeof value === 'object' && typeof value.toMillis === 'function') {
+    const ms = value.toMillis();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  return 0;
+}
+
+export function matchesAdminBookingFilter(
+  status: BookingStatus | string,
+  filter: AdminBookingFilter
+): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'pending') {
+    return status === 'requested' || status === 'payment_pending_verification';
+  }
+  if (filter === 'confirmed') return status === 'confirmed';
+  if (filter === 'completed') return status === 'completed';
+  if (filter === 'cancelled') {
+    return status === 'cancelled' || status === 'partner_declined' || status === 'payment_failed';
+  }
+  return true;
+}
+
+export function computeAdminBookingCounts<T extends { status: BookingStatus | string }>(bookings: ReadonlyArray<T>) {
+  let pending = 0;
+  let needsApproval = 0;
+  let confirmed = 0;
+  let completed = 0;
+  let cancelled = 0;
+  for (const b of bookings) {
+    if (b.status === 'requested' || b.status === 'payment_pending_verification') pending += 1;
+    if (b.status === 'payment_pending_verification') needsApproval += 1;
+    if (b.status === 'confirmed') confirmed += 1;
+    if (b.status === 'completed') completed += 1;
+    if (b.status === 'cancelled' || b.status === 'partner_declined' || b.status === 'payment_failed') {
+      cancelled += 1;
+    }
+  }
+  return {
+    all: bookings.length,
+    pending,
+    needsApproval,
+    confirmed,
+    completed,
+    cancelled,
+  };
+}
+
+export function filterAndSortAdminBookings<T extends AdminBookingLike>(
+  bookings: ReadonlyArray<T>,
+  filter: AdminBookingFilter,
+  searchQuery: string
+): T[] {
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = bookings.filter((b) => {
+    if (!matchesAdminBookingFilter(b.status, filter)) return false;
+    if (!q) return true;
+    const haystack = [
+      b.id,
+      b.customerName,
+      b.partnerName,
+      b.city,
+      b.district,
+      b.activity,
+      b.meetingPlace,
+      b.date,
+      b.receiptId,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(q);
+  });
+
+  return [...filtered].sort((a, b) => {
+    const aMs = Math.max(extractTimestampMs(a.createdAt), extractTimestampMs(a.updatedAt));
+    const bMs = Math.max(extractTimestampMs(b.createdAt), extractTimestampMs(b.updatedAt));
+    if (bMs !== aMs) return bMs - aMs;
+    return `${b.date || ''} ${b.startTime || ''}`.localeCompare(`${a.date || ''} ${a.startTime || ''}`);
+  });
+}
+
+export function detectAdminBookingChanges<T extends AdminBookingLike>(
+  prevMap: ReadonlyMap<string, AdminBookingSnapshotEntry>,
+  nextBookings: ReadonlyArray<T>
+): {
+  added: T[];
+  statusChanged: Array<{ booking: T; previousStatus: string; previousStage?: string }>;
+  nextMap: Map<string, AdminBookingSnapshotEntry>;
+} {
+  const added: T[] = [];
+  const statusChanged: Array<{ booking: T; previousStatus: string; previousStage?: string }> = [];
+  const nextMap = new Map<string, AdminBookingSnapshotEntry>();
+
+  for (const booking of nextBookings) {
+    const prev = prevMap.get(booking.id);
+    if (!prev) {
+      added.push(booking);
+    } else if (
+      prev.status !== booking.status ||
+      (booking.trackerStage && prev.trackerStage !== booking.trackerStage)
+    ) {
+      statusChanged.push({
+        booking,
+        previousStatus: String(prev.status),
+        previousStage: prev.trackerStage ? String(prev.trackerStage) : undefined,
+      });
+    }
+    nextMap.set(booking.id, {
+      status: booking.status,
+      trackerStage: booking.trackerStage,
+    });
+  }
+
+  return { added, statusChanged, nextMap };
+}
+
+export interface BookingTimelineEvent {
+  id: string;
+  title: string;
+  detail: string;
+  actor: 'customer' | 'partner' | 'admin' | 'system';
+  timestampMs: number;
+  tone: 'neutral' | 'info' | 'success' | 'warning' | 'danger';
+}
+
+export function buildAdminBookingTimeline(input: {
+  booking: AdminBookingLike;
+  messages?: ReadonlyArray<{
+    id: string;
+    senderName?: string;
+    text: string;
+    isSystem?: boolean;
+    systemKey?: string;
+    createdAt?: { toMillis?: () => number } | number | null;
+  }>;
+  activityEvents?: ReadonlyArray<{
+    id: string;
+    displayName?: string;
+    eventType?: string;
+    title: string;
+    summary: string;
+    changedFields?: string[];
+    createdAt?: { toMillis?: () => number } | number | null;
+  }>;
+}): BookingTimelineEvent[] {
+  const { booking, messages = [], activityEvents = [] } = input;
+  const items: BookingTimelineEvent[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushUnique = (dedupKey: string, item: BookingTimelineEvent) => {
+    if (seenKeys.has(dedupKey)) return;
+    seenKeys.add(dedupKey);
+    items.push(item);
+  };
+
+  const createdMs = extractTimestampMs(booking.createdAt);
+  if (createdMs > 0) {
+    pushUnique('milestone:created', {
+      id: 'milestone_created',
+      title: 'Booking created',
+      detail: `${booking.customerName || 'Customer'} requested ${booking.activity || 'outing'} with ${booking.partnerName || 'Partner'}.`,
+      actor: 'customer',
+      timestampMs: createdMs,
+      tone: 'info',
+    });
+  }
+
+  if (booking.paidAt) {
+    const paidMs = extractTimestampMs(booking.paidAt);
+    if (paidMs > 0) {
+      pushUnique('milestone:paid', {
+        id: 'milestone_paid',
+        title: 'Payment verified',
+        detail: `${formatINR(booking.amount || 0)} marked PAID${booking.receiptId ? ` · Receipt ${booking.receiptId}` : ''}.`,
+        actor: 'admin',
+        timestampMs: paidMs,
+        tone: 'success',
+      });
+    }
+  }
+
+  if (booking.onTheWayAt && booking.onTheWayAt > 0) {
+    pushUnique('milestone:on_the_way', {
+      id: 'milestone_on_the_way',
+      title: 'Partner on the way',
+      detail: `${booking.partnerName || 'Partner'} started heading to ${booking.meetingPlace || 'the meeting spot'}.`,
+      actor: 'partner',
+      timestampMs: booking.onTheWayAt,
+      tone: 'info',
+    });
+  }
+
+  if (booking.serviceStartedAt && booking.serviceStartedAt > 0) {
+    pushUnique('milestone:service_started', {
+      id: 'milestone_service_started',
+      title: booking.qrVerifiedAt ? 'QR check-in verified · Service started' : 'Service started',
+      detail: `Outing session began at ${booking.meetingPlace || 'the public venue'}.`,
+      actor: 'partner',
+      timestampMs: booking.serviceStartedAt,
+      tone: 'success',
+    });
+  }
+
+  if (booking.completedAt && booking.completedAt > 0) {
+    pushUnique('milestone:completed', {
+      id: 'milestone_completed',
+      title: 'Outing completed',
+      detail: `Booking marked completed with ${booking.partnerName || 'Partner'}.`,
+      actor: 'partner',
+      timestampMs: booking.completedAt,
+      tone: 'success',
+    });
+  }
+
+  if (booking.refundedAt) {
+    const refMs = extractTimestampMs(booking.refundedAt);
+    if (refMs > 0) {
+      pushUnique('milestone:refunded', {
+        id: 'milestone_refunded',
+        title: 'Refund processed',
+        detail: booking.cancellationReason || 'Booking refund recorded.',
+        actor: 'admin',
+        timestampMs: refMs,
+        tone: 'warning',
+      });
+    }
+  }
+
+  for (const ev of activityEvents) {
+    const ts = extractTimestampMs(ev.createdAt);
+    const key = `act:${ev.eventType || ''}:${ev.title}:${ev.summary}`;
+    const actor: BookingTimelineEvent['actor'] =
+      ev.eventType === 'payment_verified'
+        ? 'admin'
+        : ev.displayName && booking.partnerName && ev.displayName === booking.partnerName
+        ? 'partner'
+        : 'customer';
+    pushUnique(key, {
+      id: `act_${ev.id}`,
+      title: ev.title,
+      detail: ev.summary,
+      actor,
+      timestampMs: ts,
+      tone:
+        ev.eventType === 'booking_cancelled' || ev.eventType === 'refund_requested'
+          ? 'danger'
+          : ev.eventType === 'payment_verified'
+          ? 'success'
+          : 'info',
+    });
+  }
+
+  for (const msg of messages) {
+    if (!msg.isSystem) continue;
+    const ts = extractTimestampMs(msg.createdAt);
+    pushUnique(`msg:${msg.systemKey || msg.id}:${msg.text}`, {
+      id: `msg_${msg.id}`,
+      title: msg.senderName || 'Booking Timeline',
+      detail: msg.text,
+      actor: 'system',
+      timestampMs: ts,
+      tone:
+        msg.systemKey === 'booking_cancelled'
+          ? 'danger'
+          : msg.systemKey === 'payment_confirmed' ||
+            msg.systemKey === 'booking_approved' ||
+            msg.systemKey === 'booking_completed'
+          ? 'success'
+          : 'neutral',
+    });
+  }
+
+  return items.sort((a, b) => b.timestampMs - a.timestampMs);
+}
+
+export function validateCommunityPostInput(input: {
+  title?: string;
+  body?: string;
+  category?: string;
+  district?: string;
+  city?: string;
+}):
+  | {
+      ok: true;
+      data: {
+        title: string;
+        body: string;
+        category: PostCategory;
+        district: string;
+        city: string;
+      };
+    }
+  | { ok: false; error: string } {
+  const rawTitle = (input.title || '').trim();
+  const rawBody = (input.body || '').trim();
+  if (rawTitle.length < 3 || rawTitle.length > 90) {
+    return { ok: false, error: 'Title must be between 3 and 90 characters.' };
+  }
+  if (rawBody.length < 8 || rawBody.length > 600) {
+    return { ok: false, error: 'Post message must be between 8 and 600 characters.' };
+  }
+  const titleCheck = sanitizeChatMessage(rawTitle);
+  const bodyCheck = sanitizeChatMessage(rawBody);
+  if (titleCheck.hadBannedTerm || bodyCheck.hadBannedTerm) {
+    return { ok: false, error: 'Posts must stay platonic and strictly on VeloPal.' };
+  }
+  const validCategories: readonly PostCategory[] = ['looking_for_pal', 'free_weekend', 'general'];
+  const category: PostCategory = validCategories.includes(input.category as PostCategory)
+    ? (input.category as PostCategory)
+    : 'looking_for_pal';
+  const district = (input.district || '').trim().slice(0, 60) || 'Chennai';
+  const city = (input.city || '').trim().slice(0, 60) || district;
+
+  return {
+    ok: true,
+    data: {
+      title: titleCheck.text,
+      body: bodyCheck.text,
+      category,
+      district,
+      city,
+    },
+  };
+}
+
+function normalizeCityToken(value?: string): string {
+  return (value || '').trim().toLowerCase();
+}
+
+export function matchesUserCityOrDistrict(
+  post: Pick<CommunityPost, 'city' | 'district'>,
+  userCity?: string,
+  userDistrict?: string
+): boolean {
+  const targetCity = normalizeCityToken(userCity);
+  const targetDistrict = normalizeCityToken(userDistrict);
+  const postCity = normalizeCityToken(post.city);
+  const postDistrict = normalizeCityToken(post.district);
+
+  if (targetCity) {
+    return postCity === targetCity || (!postCity && postDistrict === targetDistrict);
+  }
+  if (targetDistrict) {
+    return postDistrict === targetDistrict || postCity === targetDistrict;
+  }
+  return false;
+}
+
+export function filterCommunityPosts(params: {
+  posts: ReadonlyArray<CommunityPost>;
+  filter: PostFilterId;
+  currentUid: string;
+  userCity?: string;
+  userDistrict?: string;
+  blockedAuthorIds?: ReadonlyArray<string>;
+  search?: string;
+}): CommunityPost[] {
+  const blocked = new Set(params.blockedAuthorIds || []);
+  const q = (params.search || '').trim().toLowerCase();
+
+  return params.posts
+    .filter((post) => {
+      if (post.removedByAdmin) return false;
+      if (blocked.has(post.authorId) && post.authorId !== params.currentUid) return false;
+      if (params.filter === 'my_posts') {
+        if (post.authorId !== params.currentUid) return false;
+      } else if (params.filter === 'my_city') {
+        if (!matchesUserCityOrDistrict(post, params.userCity, params.userDistrict)) return false;
+      } else if (params.filter === 'looking_for_pal') {
+        if (post.category !== 'looking_for_pal') return false;
+      } else if (params.filter === 'free_weekend') {
+        if (post.category !== 'free_weekend') return false;
+      }
+      if (!q) return true;
+      return `${post.title} ${post.body} ${post.city} ${post.district} ${post.authorName}`
+        .toLowerCase()
+        .includes(q);
+    })
+    .sort((a, b) => b.createdAtMs - a.createdAtMs);
+}
+
+export function hasUnreadCityPosts(params: {
+  posts: ReadonlyArray<Pick<CommunityPost, 'authorId' | 'city' | 'district' | 'removedByAdmin' | 'createdAtMs'>>;
+  currentUid: string;
+  userCity?: string;
+  userDistrict?: string;
+  lastVisitedMs: number;
+  blockedAuthorIds?: ReadonlyArray<string>;
+}): boolean {
+  const blocked = new Set(params.blockedAuthorIds || []);
+  return params.posts.some((post) => {
+    if (post.removedByAdmin) return false;
+    if (post.authorId === params.currentUid) return false;
+    if (blocked.has(post.authorId)) return false;
+    if (post.createdAtMs <= params.lastVisitedMs) return false;
+    return matchesUserCityOrDistrict(post, params.userCity, params.userDistrict);
+  });
+}
+
+export type FloatingSosOverlayKind =
+  | 'none'
+  | 'partner_profile'
+  | 'partner_details'
+  | 'booking_form'
+  | 'payment'
+  | 'confirmation'
+  | 'other_modal';
+
+export function hasRelevantActiveOrConfirmedBooking(
+  activeBookings?: ReadonlyArray<{ status?: string; trackerStage?: string }>
+): boolean {
+  if (!Array.isArray(activeBookings)) return false;
+  return activeBookings.some((b) => {
+    if (b.status === 'confirmed') return true;
+    return b.trackerStage === 'on_the_way' || b.trackerStage === 'service_started';
+  });
+}
+
+export function isLiveOrActiveBookingSosEnlarged(params: {
+  subPage?: string | null;
+  activeBookings?: ReadonlyArray<{ status?: string; trackerStage?: string }>;
+}): boolean {
+  if (params.subPage === 'live_tracking') return true;
+  return hasRelevantActiveOrConfirmedBooking(params.activeBookings);
+}
+
+/**
+ * Strict floating SOS visibility:
+ * - Never shown on partner profile popup, partner details, partner selection (Search),
+ *   booking form, payment screen, or booking confirmation popup.
+ * - Shown ONLY on Home (when no sheet/popup is open) or during an active/confirmed booking
+ *   (live_tracking, or Bookings/Chat while an active or confirmed booking exists).
+ */
+export function shouldShowFloatingSos(params: {
+  hasActiveSosOverlay?: boolean;
+  activeTab: string;
+  subPage?: string | null;
+  modalKind?: FloatingSosOverlayKind;
+  activeBookings?: ReadonlyArray<{ status?: string; trackerStage?: string }>;
+}): boolean {
+  if (params.hasActiveSosOverlay) return false;
+  if (params.modalKind && params.modalKind !== 'none') return false;
+
+  const sub = params.subPage || null;
+  if (sub === 'live_tracking') return true;
+  if (sub) return false;
+
+  if (params.activeTab === 'home') return true;
+
+  if (params.activeTab === 'bookings' || params.activeTab === 'chat') {
+    return hasRelevantActiveOrConfirmedBooking(params.activeBookings);
+  }
+
+  return false;
+}
+
+export type PartnerBookingStep = 'profile' | 'book' | 'confirm' | 'pay';
+
+export interface PartnerBookingPresentation {
+  step: PartnerBookingStep;
+  mode: 'fullscreen';
+  title: string;
+  subtitle?: string;
+  backLabel: string;
+  closeLabel: string;
+  overlayKind: FloatingSosOverlayKind;
+  showFloatingSos: false;
+  showBottomNav: false;
+}
+
+export function getPartnerBookingPresentation(
+  step: PartnerBookingStep,
+  partnerName: string,
+  subtitle?: string
+): PartnerBookingPresentation {
+  const safeName = (partnerName || 'Companion').trim() || 'Companion';
+  switch (step) {
+    case 'profile':
+      return {
+        step: 'profile',
+        mode: 'fullscreen',
+        title: safeName,
+        subtitle,
+        backLabel: 'Back to browse',
+        closeLabel: 'Close partner profile',
+        overlayKind: 'partner_profile',
+        showFloatingSos: false,
+        showBottomNav: false,
+      };
+    case 'book':
+      return {
+        step: 'book',
+        mode: 'fullscreen',
+        title: 'Book outing',
+        subtitle: `with ${safeName}`,
+        backLabel: 'Back to partner profile',
+        closeLabel: 'Close booking',
+        overlayKind: 'booking_form',
+        showFloatingSos: false,
+        showBottomNav: false,
+      };
+    case 'confirm':
+      return {
+        step: 'confirm',
+        mode: 'fullscreen',
+        title: 'Booking created',
+        subtitle: `with ${safeName}`,
+        backLabel: 'View My Bookings',
+        closeLabel: 'Close booking confirmation',
+        overlayKind: 'confirmation',
+        showFloatingSos: false,
+        showBottomNav: false,
+      };
+    case 'pay':
+      return {
+        step: 'pay',
+        mode: 'fullscreen',
+        title: 'UPI payment',
+        subtitle,
+        backLabel: 'Back to booking summary',
+        closeLabel: 'Close payment',
+        overlayKind: 'payment',
+        showFloatingSos: false,
+        showBottomNav: false,
+      };
+  }
+}
+
+export interface VisualViewportFrame {
+  useDynamicViewportHeight: boolean;
+  heightPx: number | null;
+  topPx: number;
+  keyboardOpen: boolean;
+}
+
+/**
+ * Keeps full-screen pages sized to 100dvh normally, and shrinks cleanly to
+ * visualViewport.height when an on-screen mobile keyboard opens so sticky CTAs
+ * and inputs are never hidden behind iOS/Android keyboards or browser bars.
+ */
+export function computeVisualViewportFrame(params: {
+  windowHeight: number;
+  visualHeight?: number | null;
+  visualOffsetTop?: number | null;
+}): VisualViewportFrame {
+  const wh = Math.max(320, Math.round(params.windowHeight || 0));
+  const vh =
+    typeof params.visualHeight === 'number' && Number.isFinite(params.visualHeight) && params.visualHeight > 180
+      ? Math.round(params.visualHeight)
+      : null;
+  const topPx =
+    typeof params.visualOffsetTop === 'number' && Number.isFinite(params.visualOffsetTop) && params.visualOffsetTop > 0
+      ? Math.round(params.visualOffsetTop)
+      : 0;
+
+  if (vh !== null && wh - vh > 90) {
+    return {
+      useDynamicViewportHeight: false,
+      heightPx: vh,
+      topPx,
+      keyboardOpen: true,
+    };
+  }
+
+  return {
+    useDynamicViewportHeight: true,
+    heightPx: null,
+    topPx: 0,
+    keyboardOpen: false,
+  };
+}
+
+export interface FloatingSosPlacement {
+  rightPx: number;
+  anchorTop: number;
+  offsetY: number;
+  minOffset: number;
+  maxOffset: number;
+  resolvedTop: number;
+  buttonSize: number;
+  profileCenterX: number;
+}
+
+/**
+ * Computes one unified floating SOS button placement across the entire app:
+ * - Centered horizontally directly above the Profile tab icon (using measured rect or exact nav math)
+ * - Positioned 12px above the top edge of the floating tab bar (or safe baseline with safe-area inset)
+ * - Automatically lifted 12px above any active sticky bottom bar or open soft keyboard
+ * - Draggable only upward up to the sticky header clearance (never onto the tab bar/sticky bar/keyboard)
+ */
+export function computeFloatingSosPlacement(params: {
+  viewportWidth: number;
+  viewportHeight: number;
+  enlarged?: boolean;
+  savedOffsetY?: number;
+  safeAreaBottom?: number;
+  keyboardInset?: number;
+  avoidBarTopPx?: number | null;
+  tabBarTopPx?: number | null;
+  profileCenterX?: number | null;
+}): FloatingSosPlacement {
+  const vw = Math.max(280, Math.round(params.viewportWidth || 412));
+  const vh = Math.max(420, Math.round(params.viewportHeight || 800));
+  const buttonSize = params.enlarged ? 64 : 56;
+  const headerSafeTop = 84;
+  const safeBottom = Math.max(0, Math.round(params.safeAreaBottom || 0));
+  const keyboardInset = Math.max(0, Math.round(params.keyboardInset || 0));
+
+  // Mirror <nav class="w-[calc(100%-24px)] max-w-md"> + inner "p-1.5 grid grid-cols-5"
+  const fallbackNavWidth = Math.min(Math.max(240, vw - 24), 448);
+  const fallbackNavRightGap = (vw - fallbackNavWidth) / 2;
+  const fallbackColWidth = (fallbackNavWidth - 12) / 5;
+  const fallbackProfileCenterX = vw - (fallbackNavRightGap + 6 + fallbackColWidth / 2);
+
+  const profileCenterX =
+    typeof params.profileCenterX === 'number' && Number.isFinite(params.profileCenterX)
+      ? params.profileCenterX
+      : fallbackProfileCenterX;
+
+  const profileCenterFromRight = vw - profileCenterX;
+  const rawRight = Math.round(profileCenterFromRight - buttonSize / 2);
+  const rightPx = Math.min(vw - buttonSize - 8, Math.max(8, rawRight));
+
+  // Floating tab bar sits bottom-3 (12px) + safeBottom, height = 60px (p-1.5 + h-12) -> top at vh - 72 - safeBottom
+  const defaultTabBarTop = vh - 72 - safeBottom;
+  const resolvedTabBarTop =
+    typeof params.tabBarTopPx === 'number' && Number.isFinite(params.tabBarTopPx)
+      ? Math.min(defaultTabBarTop, params.tabBarTopPx)
+      : defaultTabBarTop;
+
+  let maxBottomEdge = resolvedTabBarTop - 12;
+
+  if (typeof params.avoidBarTopPx === 'number' && Number.isFinite(params.avoidBarTopPx)) {
+    maxBottomEdge = Math.min(maxBottomEdge, Math.round(params.avoidBarTopPx) - 12);
+  }
+  if (keyboardInset > 0) {
+    maxBottomEdge = Math.min(maxBottomEdge, vh - keyboardInset - 12);
+  }
+
+  const anchorTop = Math.max(headerSafeTop, Math.round(maxBottomEdge - buttonSize));
+  const minOffset = Math.min(0, headerSafeTop - anchorTop);
+  const maxOffset = 0;
+
+  const rawSaved = Number.isFinite(params.savedOffsetY) ? Number(params.savedOffsetY) : 0;
+  // Saved offsets are stored <= 0 (distance lifted above anchorTop)
+  const offsetY = Math.min(maxOffset, Math.max(minOffset, Math.min(0, Math.round(rawSaved))));
+
+  return {
+    rightPx,
+    anchorTop,
+    offsetY,
+    minOffset,
+    maxOffset,
+    resolvedTop: Math.max(headerSafeTop, anchorTop + offsetY),
+    buttonSize,
+    profileCenterX,
+  };
+}
+
+export interface SimpleRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export function sosRectsOverlap(a: SimpleRect, b: SimpleRect, pad = 0): boolean {
+  return !(
+    a.right + pad <= b.left ||
+    a.left - pad >= b.right ||
+    a.bottom + pad <= b.top ||
+    a.top - pad >= b.bottom
+  );
+}
+
+export const FLOATING_SOS_REQUIRED_SCREENS = [
+  'Home',
+  'ActiveBooking',
+] as const;
+
+export function auditFloatingSosCoverage(
+  coveredScreens: ReadonlyArray<string>,
+  hasOverlapViolation = false
+): { ok: boolean; missing: string[]; covered: string[]; overlapViolation: boolean } {
+  const set = new Set(coveredScreens.map((s) => s.trim().toLowerCase()));
+  const missing = FLOATING_SOS_REQUIRED_SCREENS.filter((s) => !set.has(s.toLowerCase()));
+  return {
+    ok: missing.length === 0 && !hasOverlapViolation,
+    missing: [...missing],
+    covered: [...FLOATING_SOS_REQUIRED_SCREENS],
+    overlapViolation: hasOverlapViolation,
+  };
+}
+
+export const SOS_ESCALATION_SECONDS = 60;
+export const SOS_PUSH_REPEAT_INTERVAL_MS = 20_000;
+export const SOS_PUSH_MAX_REPEATS = 30;
+export const HONEST_BROWSER_ALARM_NOTICE =
+  'Browsers cannot play a looping alarm when the app is fully closed. For guaranteed alerts keep Alarm mode on, or use the future native app.';
+export const IOS_PUSH_SOUND_NOTICE =
+  'On iPhone, tap Share, then Add to Home Screen, then open VeloPal from the Home Screen. iOS only plays a normal notification sound.';
+
+export function getSosAlertCreatedAtMs(alert: {
+  createdAtMs?: number;
+  lastLocationAt?: number;
+  createdAt?: { toMillis?: () => number } | null;
+}): number {
+  if (typeof alert.createdAtMs === 'number' && Number.isFinite(alert.createdAtMs) && alert.createdAtMs > 0) {
+    return alert.createdAtMs;
+  }
+  const fromTs = alert.createdAt?.toMillis?.();
+  if (typeof fromTs === 'number' && Number.isFinite(fromTs) && fromTs > 0) {
+    return fromTs;
+  }
+  if (typeof alert.lastLocationAt === 'number' && Number.isFinite(alert.lastLocationAt) && alert.lastLocationAt > 0) {
+    return alert.lastLocationAt;
+  }
+  return Date.now();
+}
+
+export interface SosEscalationState {
+  elapsedSeconds: number;
+  isUnacknowledged: boolean;
+  isEscalated60s: boolean;
+  sirenCadence: 'stopped' | 'normal' | 'escalated';
+  userBannerText: string | null;
+}
+
+export function getSosEscalationState(
+  alert: {
+    status?: string;
+    createdAtMs?: number;
+    lastLocationAt?: number;
+    createdAt?: { toMillis?: () => number } | null;
+  } | null | undefined,
+  nowMs = Date.now()
+): SosEscalationState {
+  if (!alert || alert.status !== 'active') {
+    return {
+      elapsedSeconds: 0,
+      isUnacknowledged: false,
+      isEscalated60s: false,
+      sirenCadence: 'stopped',
+      userBannerText: null,
+    };
+  }
+  const createdMs = getSosAlertCreatedAtMs(alert);
+  const elapsedSeconds = Math.max(0, Math.floor((nowMs - createdMs) / 1000));
+  const isEscalated60s = elapsedSeconds >= SOS_ESCALATION_SECONDS;
+  return {
+    elapsedSeconds,
+    isUnacknowledged: true,
+    isEscalated60s,
+    sirenCadence: isEscalated60s ? 'escalated' : 'normal',
+    userBannerText: isEscalated60s
+      ? 'No admin has responded. Tap Call 112 immediately if you are in danger.'
+      : null,
+  };
+}
+
+export function buildSosPushPayloadSpec(input: {
+  alertId: string;
+  userName?: string;
+  city?: string;
+  district?: string;
+  role?: string;
+  attempt?: number;
+}): {
+  title: string;
+  body: string;
+  tag: string;
+  renotify: true;
+  requireInteraction: true;
+  targetScreen: 'admin_sos_reports';
+  targetId: string;
+  url: string;
+} {
+  const safeName = (input.userName || 'VeloPal Member').trim().slice(0, 60) || 'VeloPal Member';
+  const loc = (input.city || input.district || '').trim().slice(0, 40);
+  const roleLabel = input.role === 'partner' ? 'Partner' : 'Customer';
+  const attemptSuffix = input.attempt && input.attempt > 1 ? ` (Alert #${input.attempt})` : '';
+  const body = loc
+    ? `${safeName} (${roleLabel}) in ${loc} triggered SOS! Tap to respond${attemptSuffix}.`
+    : `${safeName} (${roleLabel}) triggered SOS! Tap to respond${attemptSuffix}.`;
+
+  return {
+    title: 'SOS EMERGENCY',
+    body,
+    tag: `vp-sos-${input.alertId}`,
+    renotify: true,
+    requireInteraction: true,
+    targetScreen: 'admin_sos_reports',
+    targetId: input.alertId,
+    url: `/?notif=admin_sos_reports&alertId=${encodeURIComponent(input.alertId)}`,
+  };
+}
+
+export function shouldRepeatSosPush(input: {
+  status?: string;
+  attemptCount: number;
+  lastPushAtMs: number;
+  nowMs?: number;
+}): boolean {
+  if (input.status !== 'active') return false;
+  if (input.attemptCount >= SOS_PUSH_MAX_REPEATS) return false;
+  const now = typeof input.nowMs === 'number' ? input.nowMs : Date.now();
+  return now - input.lastPushAtMs >= SOS_PUSH_REPEAT_INTERVAL_MS;
+}
+
+export const CUSTOMER_ARCHIVABLE_BOOKING_STATUSES: ReadonlyArray<string> = [
+  'cancelled',
+  'completed',
+  'partner_declined',
+  'payment_failed',
+];
+
+export interface CustomerArchiveEligibility {
+  eligible: boolean;
+  needsCancellation: boolean;
+  reason: string;
+}
+
+export function canCustomerArchiveBooking(
+  booking: { customerId?: string; status?: string; customerArchived?: boolean },
+  viewerUid: string,
+  paymentStatus?: string
+): CustomerArchiveEligibility {
+  if (!viewerUid || booking.customerId !== viewerUid) {
+    return {
+      eligible: false,
+      needsCancellation: false,
+      reason: 'Only the customer who created this booking can remove it.',
+    };
+  }
+  if (booking.customerArchived) {
+    return {
+      eligible: false,
+      needsCancellation: false,
+      reason: 'This booking has already been removed from My Bookings.',
+    };
+  }
+  if (booking.status === 'disputed') {
+    return {
+      eligible: false,
+      needsCancellation: false,
+      reason: 'Disputed bookings remain locked until Admin finishes the review.',
+    };
+  }
+  if (!booking.status || !CUSTOMER_ARCHIVABLE_BOOKING_STATUSES.includes(booking.status)) {
+    return {
+      eligible: false,
+      needsCancellation: booking.status === 'requested' || booking.status === 'confirmed' || booking.status === 'payment_pending_verification',
+      reason: 'Active bookings cannot be deleted. Please cancel this booking first.',
+    };
+  }
+  if (paymentStatus === 'pending_verification') {
+    return {
+      eligible: false,
+      needsCancellation: false,
+      reason: 'This booking has a payment proof awaiting Admin verification and cannot be removed yet.',
+    };
+  }
+  return {
+    eligible: true,
+    needsCancellation: false,
+    reason: 'Removes this booking from My Bookings while keeping payment receipts and Admin history intact.',
+  };
+}
+
+export function isBookingVisibleInCustomerList(booking: { customerArchived?: boolean }): boolean {
+  return booking.customerArchived !== true;
+}
+
+
+
 
 

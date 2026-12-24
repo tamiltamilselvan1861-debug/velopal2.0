@@ -158,7 +158,9 @@ service cloud.firestore {
         && (!('noShowStatus' in data) || data.noShowStatus in ['none', 'no_show_pending', 'confirmed_no_show', 'exception_approved'])
         && isOptString(data, 'partnerExplanation', 600)
         && isOptString(data, 'cancellationReason', 400)
-        && isOptString(data, 'qrToken', 32);
+        && isOptString(data, 'qrToken', 32)
+        && (!('customerArchived' in data) || data.customerArchived is bool)
+        && (!('customerArchivedAt' in data) || (data.customerArchivedAt is number && data.customerArchivedAt >= 0));
     }
 
     function calcExpectedPlatformFee(amount) {
@@ -532,6 +534,18 @@ service cloud.firestore {
           && incoming().platformFee == existing().platformFee
           && incoming().partnerEarning == existing().partnerEarning
           && incoming().diff(existing()).affectedKeys().hasOnly(['partnerExplanation', 'updatedAt'])
+        ) || (
+          // Customer soft-deletes / archives only inactive (cancelled, completed, partner_declined, or payment_failed) bookings; financial & admin history preserved
+          existing().customerId == request.auth.uid
+          && existing().status in ['cancelled', 'completed', 'partner_declined', 'payment_failed']
+          && incoming().customerArchived == true
+          && incoming().customerArchivedAt is number
+          && incoming().status == existing().status
+          && incoming().amount == existing().amount
+          && incoming().hourlyRate == existing().hourlyRate
+          && incoming().platformFee == existing().platformFee
+          && incoming().partnerEarning == existing().partnerEarning
+          && incoming().diff(existing()).affectedKeys().hasOnly(['customerArchived', 'customerArchivedAt', 'updatedAt'])
         )
       );
       allow delete: if isAdmin();
@@ -598,7 +612,7 @@ service cloud.firestore {
         isAdmin() || (
           isVerified()
           && existing().customerId == request.auth.uid
-          && existing().status in ['pending_verification', 'rejected']
+          && existing().status == 'rejected'
           && incoming().customerId == existing().customerId
           && incoming().bookingId == bookingId
           && incoming().status == 'pending_verification'
@@ -893,10 +907,8 @@ service cloud.firestore {
           ))
           && isOptString(incoming(), 'payeeName', 60)
           && isOptString(incoming(), 'merchantCode', 4)
+          && (!('paymentProvider' in incoming()) || incoming().paymentProvider in ['manual_upi', 'merchant_upi_gateway'])
           && isOptString(incoming(), 'vpaLastError', 250)
-          && (!('platformFeeEnabled' in incoming()) || incoming().platformFeeEnabled is bool)
-          && (!('commissionPercent' in incoming()) || (incoming().commissionPercent is number && incoming().commissionPercent >= 0 && incoming().commissionPercent <= 50))
-          && (!('fixedPlatformFee' in incoming()) || (incoming().fixedPlatformFee is number && incoming().fixedPlatformFee >= 0 && incoming().fixedPlatformFee <= 1000))
           && (!('platformFeeEnabled' in incoming()) || incoming().platformFeeEnabled is bool)
           && (!('commissionPercent' in incoming()) || (incoming().commissionPercent is number && incoming().commissionPercent >= 0 && incoming().commissionPercent <= 50))
           && (!('fixedPlatformFee' in incoming()) || (incoming().fixedPlatformFee is number && incoming().fixedPlatformFee >= 0 && incoming().fixedPlatformFee <= 1000))

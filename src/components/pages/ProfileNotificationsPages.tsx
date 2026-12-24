@@ -17,7 +17,6 @@ import {
   CaretRight,
   Bell,
   Receipt,
-  QrCode,
   Lifebuoy,
   EnvelopeOpen,
   EnvelopeSimple,
@@ -48,7 +47,7 @@ import { getEnvAuditList } from '../../constants/env';
 import type { AppNotification, ReceiptRecord, SosAlert, SubPage, UserMode, UserProfile } from '../../types';
 import { EmptyState, GlassPanel, StatusLabel, VerifiedTick } from '../glass/GlassUI';
 import { GlassButton } from '../glass/GlassButton';
-import { ThemeToggle } from '../glass/SpecialButtons';
+import { HoldToConfirm, ThemeToggle } from '../glass/SpecialButtons';
 import { downloadReceiptPdf } from '../../lib/receiptPdf';
 
 import {
@@ -107,7 +106,14 @@ export const ProfilePage: React.FC<{
   isAdmin: boolean;
   onOpenSubPage: (page: SubPage) => void;
   onGoBookings: () => void;
-}> = ({ userProfile, mode, onChangeMode, isAdmin, onOpenSubPage, onGoBookings }) => {
+}> = ({
+  userProfile,
+  mode,
+  onChangeMode,
+  isAdmin,
+  onOpenSubPage,
+  onGoBookings,
+}) => {
   const isApproved = userProfile.partnerStatus === 'approved';
   const avatarSrc = userProfile.photoThumb || userProfile.photoURL;
   const completeness = computeProfileCompleteness(userProfile);
@@ -115,7 +121,6 @@ export const ProfilePage: React.FC<{
   const customerItems: Array<{ label: string; icon: React.ReactNode; onClick: () => void; locked?: boolean }> = [
     { label: 'My Profile & Edit', icon: <UserCircleGear size={20} weight="duotone" />, onClick: () => onOpenSubPage('profile_edit') },
     { label: 'My Bookings', icon: <CalendarCheck size={20} weight="duotone" />, onClick: onGoBookings },
-    { label: 'UPI Auto-Verify', icon: <QrCode size={20} weight="duotone" />, onClick: () => onOpenSubPage('upi_auto_verify') },
     { label: 'Payment Receipts', icon: <Receipt size={20} weight="duotone" />, onClick: () => onOpenSubPage('receipts') },
     { label: 'Support & Help', icon: <Lifebuoy size={20} weight="duotone" />, onClick: () => onOpenSubPage('support') },
     { label: 'Permissions', icon: <SlidersHorizontal size={20} weight="duotone" />, onClick: () => onOpenSubPage('permissions') },
@@ -504,6 +509,7 @@ export const SettingsPage: React.FC<{
   emailVerified: boolean;
   onOpenPrivacy: () => void;
   onOpenPermissions: () => void;
+  onResetSosPosition?: () => void;
   showToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }> = ({
   userProfile,
@@ -516,6 +522,7 @@ export const SettingsPage: React.FC<{
   emailVerified,
   onOpenPrivacy,
   onOpenPermissions,
+  onResetSosPosition,
   showToast,
 }) => {
   const debug = getFirebaseRuntimeDebug();
@@ -650,6 +657,39 @@ export const SettingsPage: React.FC<{
           <p className="text-xs text-slate-600 dark:text-white/70">Lower blur &amp; static background for battery/low-end phones.</p>
         </div>
         <TogglePill on={reduceEffects} onClick={onToggleReduceEffects} label="Toggle reduce effects" />
+      </GlassPanel>
+
+      <GlassPanel className="p-5 flex items-center justify-between gap-4">
+        <div>
+          <p className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+            <Siren size={17} weight="duotone" className="text-rose-500" />
+            Floating SOS button
+          </p>
+          <p className="text-xs text-slate-600 dark:text-white/70">
+            Default position sits directly above the Profile tab across every page.
+          </p>
+        </div>
+        <GlassButton
+          size="sm"
+          variant="secondary"
+          data-testid="reset-sos-position-btn"
+          onClick={() => {
+            if (onResetSosPosition) {
+              onResetSosPosition();
+              return;
+            }
+            try {
+              localStorage.removeItem('vp_sos_y');
+              localStorage.removeItem('vp_sos_y_posts');
+            } catch {
+              // ignore
+            }
+            window.dispatchEvent(new Event('vp:sos-position-reset'));
+            showToast('SOS position reset above Profile tab.', 'success');
+          }}
+        >
+          Reset SOS position
+        </GlassButton>
       </GlassPanel>
 
       {/* Install App (PWA) */}
@@ -1029,7 +1069,9 @@ export const PrivacyPage: React.FC = () => (
 export const EmergencyContactPage: React.FC<{
   userProfile: UserProfile;
   showToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
-}> = ({ userProfile, showToast }) => {
+  onTriggerSos: () => void;
+  onShortTapSos: () => void;
+}> = ({ userProfile, showToast, onTriggerSos, onShortTapSos }) => {
   const [name, setName] = useState(userProfile.emergencyContact?.name || '');
   const [phone, setPhone] = useState(userProfile.emergencyContact?.phone || '');
   const [relation, setRelation] = useState(userProfile.emergencyContact?.relation || '');
@@ -1118,6 +1160,23 @@ export const EmergencyContactPage: React.FC<{
 
   return (
     <div className="flex flex-col gap-5">
+      <GlassPanel className="p-4 flex flex-col gap-2" data-testid="emergency-sos-row">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-extrabold uppercase tracking-wider text-rose-600 dark:text-rose-300 flex items-center gap-1.5">
+            <Siren size={16} weight="duotone" />
+            SOS
+          </span>
+          <span className="text-[11px] font-semibold text-slate-600 dark:text-white/70">
+            Alerts Admin &amp; your emergency contact
+          </span>
+        </div>
+        <HoldToConfirm
+          label="SOS · Hold 2 seconds to send"
+          onConfirm={onTriggerSos}
+          onShortTap={onShortTapSos}
+        />
+      </GlassPanel>
+
       <GlassPanel className="p-6 flex flex-col gap-4">
         <p className="text-sm text-slate-700 dark:text-white/80">
           Shown privately on the VeloPal Admin emergency desk when you trigger Emergency Help or hold SOS. Never visible to other users.

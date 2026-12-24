@@ -36,6 +36,8 @@ import {
   Eye,
   ToggleLeft,
   ToggleRight,
+  Newspaper,
+  SpeakerHigh,
 } from '@phosphor-icons/react';
 import {
   addDoc,
@@ -86,9 +88,11 @@ import {
   hasSavedDeviceToken,
   showSystemNotification,
 } from '../../lib/push';
-import { isAudioUnlocked, playNotificationSound, unlockAudio } from '../../lib/sound';
+import { detectIsIOS } from '../../hooks/usePWAInstall';
+import { isAudioUnlocked, playNotificationSound, playSosSiren, unlockAudio } from '../../lib/sound';
 import { emitBookingSystemMessage } from '../../lib/autoMessages';
 import { buildReceiptFromBooking, downloadReceiptPdf, persistReceiptRecord } from '../../lib/receiptPdf';
+import { readPostReports, subscribePostsStore } from '../../lib/postsStore';
 import {
   ENV_STATUS_MAP,
   getEnvAuditList,
@@ -108,6 +112,7 @@ import type {
   PartnerListing,
   PartnerPenalty,
   PartnerVerificationRecord,
+  PaymentProviderId,
   PaymentRecord,
   PayoutRequest,
   PlatformAnnouncement,
@@ -122,6 +127,11 @@ import type {
   UserProfile,
 } from '../../types';
 import {
+  FLOATING_SOS_REQUIRED_SCREENS,
+  HONEST_BROWSER_ALARM_NOTICE,
+  IOS_PUSH_SOUND_NOTICE,
+  PAYMENT_PROVIDERS,
+  auditFloatingSosCoverage,
   buildNoShowRefundSummary,
   buildReceiptId,
   calculatePartnerPenaltyAmount,
@@ -132,11 +142,14 @@ import {
   detectPartnerNoShowEligibility,
   formatINR,
   formatPlatformFeeLabel,
+  getPaymentProviderConfig,
   getPaymentStatusDisplay,
   matchNames,
   normalizePlatformFeeConfig,
   sanitizeActivityBadges,
   sanitizeErrorMessage,
+  shouldShowFloatingSos,
+  sosRectsOverlap,
   validateMerchantCode,
   validateMerchantUpiId,
   validateReceiverVpaDetailed,
@@ -166,6 +179,11 @@ interface AdminProps {
   onOpenSubPage: (page: SubPage) => void;
   showToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   onTriggerConfetti?: () => void;
+  alarmModeOn?: boolean;
+  onToggleAlarmMode?: (next: boolean) => void | Promise<void>;
+  wakeLockActive?: boolean;
+  audioReady?: boolean;
+  onEnableAlerts?: () => void | Promise<void>;
 }
 
 const ProofPreviewCard: React.FC<{
@@ -267,7 +285,15 @@ function buildLast7DaysRevenue(bookings: Booking[]) {
   return days;
 }
 
-export const AdminDashboardPage: React.FC<AdminProps> = ({ settings, onOpenSubPage }) => {
+export const AdminDashboardPage: React.FC<AdminProps> = ({
+  settings,
+  onOpenSubPage,
+  alarmModeOn = false,
+  onToggleAlarmMode,
+  wakeLockActive = false,
+  audioReady = false,
+  onEnableAlerts,
+}) => {
   const [counts, setCounts] = useState({
     verifications: 0,
     approvedPartners: 0,
@@ -290,6 +316,7 @@ export const AdminDashboardPage: React.FC<AdminProps> = ({ settings, onOpenSubPa
     reviews: 0,
     supportOpen: 0,
     qrChecks: 0,
+    postReports: 0,
   });
   const [allBookings, setAllBookings] = useState<Booking[]>([]);
   const [selectedDayIdx, setSelectedDayIdx] = useState(6);
@@ -372,8 +399,14 @@ export const AdminDashboardPage: React.FC<AdminProps> = ({ settings, onOpenSubPa
     const u14 = onSnapshot(query(collection(db, 'qr_verifications'), limit(80)), (s) => {
       setCounts((c) => ({ ...c, qrChecks: s.size }));
     }, ignoreErr);
+    const syncPostReports = () => {
+      const openLocal = readPostReports().filter((r) => r.status === 'open').length;
+      setCounts((c) => ({ ...c, postReports: openLocal }));
+    };
+    syncPostReports();
+    const u15 = subscribePostsStore(syncPostReports);
     return () => {
-      u1(); u2(); u3(); u4(); u5(); u6(); u7(); u8(); u9(); u10(); u11(); u12(); u13(); u14();
+      u1(); u2(); u3(); u4(); u5(); u6(); u7(); u8(); u9(); u10(); u11(); u12(); u13(); u14(); u15();
     };
   }, [settings.noShowGraceMinutes]);
 
@@ -410,8 +443,8 @@ export const AdminDashboardPage: React.FC<AdminProps> = ({ settings, onOpenSubPa
     },
     {
       id: 'admin_payments',
-      label: 'Payments',
-      desc: 'Gateway & UPI proof checks',
+      label: 'Payment Proofs',
+      desc: 'UTR checks, screenshots & history',
       count: counts.payments,
       icon: <CurrencyInr size={24} weight="duotone" />,
       tint: 'from-emerald-500/26 via-teal-500/16 to-cyan-500/10',
@@ -473,6 +506,15 @@ export const AdminDashboardPage: React.FC<AdminProps> = ({ settings, onOpenSubPa
       count: counts.reviews,
       icon: <Star size={24} weight="duotone" />,
       tint: 'from-amber-500/26 via-yellow-500/14 to-orange-500/10',
+    },
+    {
+      id: 'admin_posts',
+      label: 'Posts Moderation',
+      desc: 'Review reported posts & clean feed',
+      count: counts.postReports,
+      icon: <Newspaper size={24} weight="duotone" />,
+      tint: 'from-pink-500/26 via-fuchsia-500/16 to-violet-500/10',
+      badgeClass: 'bg-rose-400 text-white shadow-[0_0_16px_rgba(244,63,94,0.75)]',
     },
     {
       id: 'admin_support',
@@ -569,7 +611,7 @@ export const AdminDashboardPage: React.FC<AdminProps> = ({ settings, onOpenSubPa
 
   const quickNavItems: Array<{ id: SubPage; label: string; badge?: number; icon: React.ReactNode }> = [
     { id: 'admin_verifications', label: 'Verifications', badge: counts.verifications, icon: <IdentificationCard size={17} weight="duotone" /> },
-    { id: 'admin_payments', label: 'Payments', badge: counts.payments, icon: <CurrencyInr size={17} weight="duotone" /> },
+    { id: 'admin_payments', label: 'Payment Proofs', badge: counts.payments, icon: <CurrencyInr size={17} weight="duotone" /> },
     { id: 'admin_payouts', label: 'Payouts', badge: counts.payouts, icon: <Wallet size={17} weight="duotone" /> },
     { id: 'admin_refunds', label: 'Refunds', badge: counts.refunds, icon: <ArrowCounterClockwise size={17} weight="duotone" /> },
     { id: 'admin_users', label: 'Users & Reapproval', icon: <Users size={17} weight="duotone" /> },
@@ -630,6 +672,82 @@ export const AdminDashboardPage: React.FC<AdminProps> = ({ settings, onOpenSubPa
       </aside>
 
       <div className="flex flex-col gap-4 min-w-0">
+        {/* Emergency SOS Alarm Mode & Wake Lock Control */}
+        <div
+          data-testid="admin-alarm-mode-card"
+          className={`admin-glass-surface admin-rim rounded-[26px] p-4 flex flex-col gap-2.5 border ${
+            alarmModeOn
+              ? 'border-emerald-400/50 bg-emerald-500/10'
+              : 'border-rose-400/35 bg-rose-500/8'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className={`w-10 h-10 rounded-[14px] flex items-center justify-center shrink-0 border ${
+                  alarmModeOn
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-700 dark:text-emerald-200'
+                    : 'bg-rose-500/20 border-rose-400/45 text-rose-700 dark:text-rose-200'
+                }`}
+              >
+                <Siren size={20} weight="duotone" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <p className="font-extrabold text-sm text-slate-900 dark:text-white">
+                    Emergency Alarm Mode
+                  </p>
+                  {alarmModeOn && (
+                    <span
+                      data-testid="admin-listening-sos-badge"
+                      className="px-2.5 py-0.5 rounded-full bg-emerald-500 text-white text-[10px] font-extrabold inline-flex items-center gap-1 shadow-[0_0_12px_rgba(16,185,129,0.65)]"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                      Listening for SOS
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-white/75 mt-0.5">
+                  {alarmModeOn
+                    ? `Keep browser tab open · ${wakeLockActive ? 'Screen kept awake (Wake Lock active)' : 'Audio unlocked & watching live'}`
+                    : 'Turn on to keep screen awake, unlock siren sound & catch live SOS alerts instantly'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {!audioReady && onEnableAlerts && (
+                <button
+                  type="button"
+                  onClick={() => void onEnableAlerts()}
+                  className="min-h-[40px] px-3 rounded-full bg-amber-400 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <SpeakerHigh size={15} weight="bold" />
+                  Unlock Sound
+                </button>
+              )}
+              {onToggleAlarmMode && (
+                <button
+                  type="button"
+                  data-testid="admin-alarm-mode-toggle"
+                  onClick={() => void onToggleAlarmMode(!alarmModeOn)}
+                  className={`min-h-[44px] px-3.5 rounded-full text-xs font-extrabold inline-flex items-center gap-2 border cursor-pointer glass-focus transition-colors ${
+                    alarmModeOn
+                      ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-900 dark:text-emerald-100'
+                      : 'bg-white/55 dark:bg-white/10 border-white/50 dark:border-white/25 text-slate-900 dark:text-white'
+                  }`}
+                >
+                  {alarmModeOn ? <ToggleRight size={20} weight="fill" /> : <ToggleLeft size={20} weight="duotone" />}
+                  <span>{alarmModeOn ? 'Alarm mode on' : 'Turn Alarm mode on'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-600 dark:text-white/70 leading-relaxed">
+            {HONEST_BROWSER_ALARM_NOTICE}
+            {detectIsIOS() ? ` ${IOS_PUSH_SOUND_NOTICE}` : ''}
+          </p>
+        </div>
+
         {/* Mobile/Tablet Platform Fee Status Capsule */}
         <div className="xl:hidden admin-glass-surface admin-rim rounded-[24px] p-3.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
           <div className="flex items-center gap-2 min-w-0">
@@ -1161,8 +1279,13 @@ export const AdminPaymentsPage: React.FC<{
   const [bookingsMap, setBookingsMap] = useState<Record<string, Booking>>({});
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<'all' | 'pending_verification' | 'approved' | 'rejected' | 'refunded'>('pending_verification');
+  const [filter, setFilter] = useState<'pending_verification' | 'history' | 'approved' | 'rejected' | 'refunded' | 'all'>('pending_verification');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedCustomer, setSelectedCustomer] = useState<UserProfile | null>(null);
+  const [selectedCustomerPrivate, setSelectedCustomerPrivate] = useState<{ phone?: string; email?: string } | null>(null);
+  const [verifyTarget, setVerifyTarget] = useState<PaymentRecord | null>(null);
+  const [verifyConfirmed, setVerifyConfirmed] = useState(false);
+  const [verificationNote, setVerificationNote] = useState('');
   const [rejectTarget, setRejectTarget] = useState<PaymentRecord | null>(null);
   const [reason, setReason] = useState('');
   const [actionState, setActionState] = useState<Record<string, GlassButtonAsyncState>>({});
@@ -1190,16 +1313,54 @@ export const AdminPaymentsPage: React.FC<{
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return payments.filter((p) => {
-      if (filter === 'refunded' && !p.refunded) return false;
-      if (filter === 'approved' && (p.status !== 'approved' || p.refunded)) return false;
-      if (filter !== 'all' && filter !== 'refunded' && filter !== 'approved' && p.status !== filter) return false;
+    const list = payments.filter((p) => {
+      if (filter === 'history') {
+        if (!['approved', 'rejected'].includes(p.status) && !p.refunded) return false;
+      } else if (filter === 'refunded' && !p.refunded) return false;
+      else if (filter === 'approved' && (p.status !== 'approved' || p.refunded)) return false;
+      else if (filter !== 'all' && p.status !== filter) return false;
       if (!q) return true;
       return `${p.customerName} ${p.partnerName} ${p.utrNumber} ${p.bookingId}`.toLowerCase().includes(q);
+    });
+    return [...list].sort((a, b) => {
+      const aTime =
+        (filter === 'history' ? a.verifiedByAdminAt || a.reviewedAt?.toMillis?.() : 0) ||
+        a.submittedAt?.toMillis?.() ||
+        a.paidAt?.toMillis?.() ||
+        0;
+      const bTime =
+        (filter === 'history' ? b.verifiedByAdminAt || b.reviewedAt?.toMillis?.() : 0) ||
+        b.submittedAt?.toMillis?.() ||
+        b.paidAt?.toMillis?.() ||
+        0;
+      return bTime - aTime;
     });
   }, [payments, filter, search]);
 
   const selected = payments.find((p) => p.bookingId === selectedId) || null;
+
+  useEffect(() => {
+    let active = true;
+    const customerId = selected?.customerId;
+    if (!customerId) {
+      setSelectedCustomer(null);
+      setSelectedCustomerPrivate(null);
+      return;
+    }
+    Promise.all([
+      getDoc(doc(db, 'users', customerId)).catch(() => null),
+      getDoc(doc(db, 'users', customerId, 'private', 'info')).catch(() => null),
+    ]).then(([pubSnap, privSnap]) => {
+      if (!active) return;
+      setSelectedCustomer(pubSnap?.exists() ? (pubSnap.data() as UserProfile) : null);
+      setSelectedCustomerPrivate(
+        privSnap?.exists() ? (privSnap.data() as { phone?: string; email?: string }) : null
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, [selected?.customerId]);
 
   const downloadReceiptForPayment = async (p: PaymentRecord) => {
     try {
@@ -1222,76 +1383,107 @@ export const AdminPaymentsPage: React.FC<{
     }
   };
 
-  const approvePayment = async (p: PaymentRecord) => {
-    if (p.walletCredited) {
+  const openApproveVerification = (p: PaymentRecord) => {
+    if (p.walletCredited || p.status === 'approved') {
+      showToast('Payment already verified and marked PAID.', 'info');
+      return;
+    }
+    setVerifyTarget(p);
+    setVerifyConfirmed(false);
+    setVerificationNote('');
+  };
+
+  const approvePayment = async (p: PaymentRecord, note = '') => {
+    if (p.walletCredited || p.status === 'approved') {
       showToast('Payment already verified and wallet credited.', 'info');
       return;
     }
+    if (!verifyConfirmed) {
+      showToast('Confirm that you independently verified the transaction in your bank/UPI app first.', 'error');
+      return;
+    }
     setActionState((s) => ({ ...s, [p.bookingId]: 'loading' }));
+    const cleanNote =
+      note.trim().slice(0, 200) ||
+      'Admin independently verified UTR and credit in bank/UPI statement';
     try {
-      const freshPaySnap = await getDoc(doc(db, 'payments', p.bookingId));
-      const freshPay = freshPaySnap.exists() ? (freshPaySnap.data() as PaymentRecord) : p;
-      if (freshPay.walletCredited || freshPay.status === 'approved') {
-        showToast('Payment already verified.', 'info');
-        setActionState((s) => ({ ...s, [p.bookingId]: 'idle' }));
-        return;
-      }
-      const bookingSnap = await getDoc(doc(db, 'bookings', p.bookingId));
-      const bookingData = bookingSnap.exists()
-        ? ({ id: bookingSnap.id, ...(bookingSnap.data() as Omit<Booking, 'id'>) } as Booking)
-        : bookingsMap[p.bookingId];
       const receiptId = p.receiptId || buildReceiptId(p.bookingId);
+      let bookingData: Booking | undefined = bookingsMap[p.bookingId];
 
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'payments', p.bookingId), {
-        status: 'approved',
-        verificationMethod: 'admin_manual_utr',
-        receiptId,
-        walletCredited: true,
-        paidAt: serverTimestamp(),
-        reviewedAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'bookings', p.bookingId), {
-        status: 'confirmed',
-        paymentStatus: 'approved',
-        receiptId,
-        paymentMethod: 'admin_manual_utr',
-        paidAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(
-        doc(db, 'wallets', p.partnerId),
-        {
-          uid: p.partnerId,
-          availableBalance: increment(p.partnerEarning),
-          pendingBalance: increment(0),
-          totalEarned: increment(p.partnerEarning),
-          frozenBalance: increment(0),
+      await runTransaction(db, async (tx) => {
+        const payRef = doc(db, 'payments', p.bookingId);
+        const bookingRef = doc(db, 'bookings', p.bookingId);
+        const freshPaySnap = await tx.get(payRef);
+        const freshBookingSnap = await tx.get(bookingRef);
+        if (!freshPaySnap.exists()) {
+          throw new Error('Payment submission record does not exist.');
+        }
+        const freshPay = freshPaySnap.data() as PaymentRecord;
+        if (freshPay.walletCredited || freshPay.status === 'approved') {
+          throw new Error('Payment has already been verified and credited.');
+        }
+        if (freshPay.status !== 'pending_verification') {
+          throw new Error('Only PENDING payments can be approved.');
+        }
+        if (freshBookingSnap.exists()) {
+          bookingData = {
+            id: freshBookingSnap.id,
+            ...(freshBookingSnap.data() as Omit<Booking, 'id'>),
+          };
+        }
+
+        tx.update(payRef, {
+          status: 'approved',
+          verificationMethod: 'admin_manual_utr',
+          verificationNote: cleanNote,
+          verifiedByAdminAt: Date.now(),
+          receiptId,
+          walletCredited: true,
+          paidAt: serverTimestamp(),
+          reviewedAt: serverTimestamp(),
+        });
+        tx.update(bookingRef, {
+          status: 'confirmed',
+          paymentStatus: 'approved',
+          trackerStage: 'confirmed',
+          receiptId,
+          paymentMethod: 'admin_manual_utr',
+          paidAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-      batch.set(doc(collection(db, 'notifications')), {
-        userId: p.customerId,
-        title: 'Payment Approved',
-        body: `Your ₹${p.amount} UPI payment is approved (PAID) and your booking with ${p.partnerName} is CONFIRMED.`,
-        type: 'payment',
-        targetScreen: 'bookings',
-        targetId: p.bookingId,
-        read: false,
-        createdAt: serverTimestamp(),
+        });
+        tx.set(
+          doc(db, 'wallets', freshPay.partnerId),
+          {
+            uid: freshPay.partnerId,
+            availableBalance: increment(freshPay.partnerEarning),
+            pendingBalance: increment(0),
+            totalEarned: increment(freshPay.partnerEarning),
+            frozenBalance: increment(0),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+        tx.set(doc(collection(db, 'notifications')), {
+          userId: freshPay.customerId,
+          title: 'Payment Approved',
+          body: `Your ₹${freshPay.amount} UPI payment is approved (PAID) and your booking with ${freshPay.partnerName} is CONFIRMED.`,
+          type: 'payment',
+          targetScreen: 'bookings',
+          targetId: p.bookingId,
+          read: false,
+          createdAt: serverTimestamp(),
+        });
+        tx.set(doc(collection(db, 'notifications')), {
+          userId: freshPay.partnerId,
+          title: 'You have received a new booking!',
+          body: `Confirmed with ${freshPay.customerName}. ${formatINR(freshPay.partnerEarning)} net payout (after ${formatINR(freshPay.platformFee)} fee) added to your wallet.`,
+          type: 'payment',
+          targetScreen: 'partner_wallet',
+          targetId: p.bookingId,
+          read: false,
+          createdAt: serverTimestamp(),
+        });
       });
-      batch.set(doc(collection(db, 'notifications')), {
-        userId: p.partnerId,
-        title: 'You have received a new booking!',
-        body: `Confirmed with ${p.customerName}. ${formatINR(p.partnerEarning)} net payout (after ${formatINR(p.platformFee)} fee) added to your wallet.`,
-        type: 'payment',
-        targetScreen: 'partner_wallet',
-        targetId: p.bookingId,
-        read: false,
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit();
 
       if (bookingData) {
         const receipt = buildReceiptFromBooking(
@@ -1307,7 +1499,7 @@ export const AdminPaymentsPage: React.FC<{
         bookingId: p.bookingId,
         senderId: actorUid,
         systemKey: 'payment_confirmed',
-        customText: 'Payment received and verified. Booking is confirmed!',
+        customText: `Payment independently verified (UTR ${p.utrNumber || 'manual'}). Status marked PAID & booking confirmed!`,
       });
       void emitBookingSystemMessage({
         bookingId: p.bookingId,
@@ -1326,8 +1518,11 @@ export const AdminPaymentsPage: React.FC<{
       });
 
       onTriggerConfetti?.();
+      setVerifyTarget(null);
+      setVerifyConfirmed(false);
+      setVerificationNote('');
       setActionState((s) => ({ ...s, [p.bookingId]: 'success' }));
-      showToast('Payment approved (PAID) & booking confirmed!', 'success');
+      showToast('Payment independently verified (PAID) & booking confirmed!', 'success');
       setTimeout(() => setActionState((s) => ({ ...s, [p.bookingId]: 'idle' })), 1400);
     } catch (err) {
       setActionState((s) => ({ ...s, [p.bookingId]: 'error' }));
@@ -1381,14 +1576,18 @@ export const AdminPaymentsPage: React.FC<{
       bookingsMap[selected.bookingId]?.status,
       selected.refunded || bookingsMap[selected.bookingId]?.refunded
     );
+    const selectedCustomerName =
+      selectedCustomer?.verifiedName || selectedCustomer?.displayName || selected.customerName;
+    const selectedCustomerContact =
+      selectedCustomer?.phone || selectedCustomerPrivate?.phone || selectedCustomerPrivate?.email || 'Not provided';
     return (
       <div className="flex flex-col gap-4">
         <AdminTitleBar
-          title={`${selected.customerName} → ${selected.partnerName}`}
-          subtitle={`Booking ${selected.bookingId.slice(0, 12)} · ${payStatus.label}`}
+          title={`${selectedCustomerName} → ${selected.partnerName}`}
+          subtitle={`Payment Proof · ${payStatus.label}`}
           icon={<CurrencyInr size={22} weight="duotone" />}
           action={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {(selected.status === 'approved' || selected.refunded) && (
                 <GlassButton size="sm" variant="secondary" onClick={() => downloadReceiptForPayment(selected)}>
                   <FilePdf size={15} weight="duotone" />
@@ -1396,31 +1595,52 @@ export const AdminPaymentsPage: React.FC<{
                 </GlassButton>
               )}
               <GlassButton size="sm" variant="secondary" onClick={() => setSelectedId(null)}>
-                All payments
+                All proofs
               </GlassButton>
             </div>
           }
         />
 
         <div className="liquid-glass-lite admin-rim rounded-[32px] p-4 sm:p-5 flex flex-col gap-4">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-3xl font-extrabold font-dot text-slate-900 dark:text-white">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-3xl font-extrabold font-dot text-slate-900 dark:text-white tabular-nums">
               <RollingNumber value={formatINR(selected.amount)} />
             </p>
             <StatusChip label={`${payStatus.shortBadge} · ${payStatus.label}`} tone={payStatus.tone} />
           </div>
 
-          {selected.screenshotUrl && (
-            <ProofPreviewCard
-              url={selected.screenshotUrl}
-              mimeType={selected.screenshotMimeType}
-              storageType={selected.screenshotStorageType}
-              label="Payment Proof"
-              onZoom={(src, alt) => setZoomMedia({ src, alt: `${alt} — ${selected.customerName}` })}
-            />
+          {selected.screenshotUrl ? (
+            <div className="flex flex-col gap-2">
+              <ProofPreviewCard
+                url={selected.screenshotUrl}
+                mimeType={selected.screenshotMimeType}
+                storageType={selected.screenshotStorageType}
+                label="Payment Screenshot"
+                onZoom={(src, alt) => setZoomMedia({ src, alt: `${alt} — ${selectedCustomerName}` })}
+              />
+              {!isPdfProofUrl(selected.screenshotUrl, selected.screenshotMimeType) && (
+                <GlassButton
+                  size="sm"
+                  variant="secondary"
+                  onClick={() =>
+                    setZoomMedia({
+                      src: selected.screenshotUrl!,
+                      alt: `Payment Screenshot — ${selectedCustomerName}`,
+                    })
+                  }
+                >
+                  <Eye size={15} weight="duotone" />
+                  Open screenshot
+                </GlassButton>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-[20px] bg-white/25 dark:bg-white/6 border border-white/25 p-3 text-xs font-semibold text-slate-600 dark:text-white/70">
+              No payment screenshot was attached to this submission.
+            </div>
           )}
 
-          <div className="grid grid-cols-2 gap-2.5 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
             <div className="rounded-[20px] bg-white/35 dark:bg-white/6 border border-white/30 dark:border-white/12 p-3">
               <p className="text-slate-600 dark:text-white/60 font-semibold">Partner share (Post-fee)</p>
               <p className="font-extrabold font-dot text-sm text-emerald-700 dark:text-emerald-300 mt-0.5 tabular-nums">{formatINR(selected.partnerEarning)}</p>
@@ -1441,29 +1661,78 @@ export const AdminPaymentsPage: React.FC<{
               </p>
               <p className="font-extrabold font-dot text-sm text-slate-900 dark:text-white mt-0.5 tabular-nums">{formatINR(selected.platformFee)}</p>
             </div>
-            <div className="rounded-[20px] bg-white/35 dark:bg-white/6 border border-white/30 dark:border-white/12 p-3 col-span-2 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <p className="text-slate-600 dark:text-white/60 font-semibold">12-digit UTR reference</p>
-                <p className="font-bold text-slate-900 dark:text-white font-dot truncate mt-0.5">
+            <div className="rounded-[20px] bg-white/35 dark:bg-white/6 border border-white/30 dark:border-white/12 p-3 sm:col-span-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <p className="text-slate-600 dark:text-white/60 font-semibold">Actual UTR / transaction ID</p>
+                <p className="font-bold text-slate-900 dark:text-white font-dot break-all mt-0.5 tabular-nums">
                   {selected.utrNumber || 'Not provided'}
-                </p>
-                <p className="font-mono text-[10px] text-slate-600 dark:text-white/65 mt-0.5 truncate">
-                  Customer: {selected.customerName} ({selected.customerId}) · Submitted: {formatActivityDateTime(selected.submittedAt || selected.paidAt)}
                 </p>
               </div>
               {selected.utrNumber && (
-                <LiquidCopy value={selected.utrNumber} label="Copy UTR" />
+                <div className="shrink-0 self-start sm:self-center">
+                  <LiquidCopy value={selected.utrNumber} label="Copy UTR" />
+                </div>
               )}
             </div>
-            <div className="rounded-[20px] bg-white/35 dark:bg-white/6 border border-white/30 dark:border-white/12 p-3 col-span-2 flex items-center justify-between gap-2">
-              <div className="min-w-0">
+            <div className="rounded-[20px] bg-white/35 dark:bg-white/6 border border-white/30 dark:border-white/12 p-3 sm:col-span-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div className="min-w-0 flex-1">
                 <p className="text-slate-600 dark:text-white/60 font-semibold">Booking ID &amp; Receiver UPI ID</p>
-                <p className="font-mono text-[11px] font-bold text-slate-900 dark:text-white truncate mt-0.5">{selected.bookingId}</p>
-                <p className="text-[11px] text-slate-600 dark:text-white/70 truncate mt-0.5">
+                <p className="font-mono text-[11px] font-bold text-slate-900 dark:text-white break-all mt-0.5">{selected.bookingId}</p>
+                <p className="text-[11px] text-slate-600 dark:text-white/70 break-all mt-0.5">
                   UPI: {selected.upiIdUsed || 'Not recorded'}
                 </p>
               </div>
-              <LiquidCopy value={selected.bookingId} label="Copy ID" />
+              <div className="shrink-0 self-start sm:self-center">
+                <LiquidCopy value={selected.bookingId} label="Copy ID" />
+              </div>
+            </div>
+            <div className="rounded-[20px] bg-white/35 dark:bg-white/6 border border-white/30 dark:border-white/12 p-3 sm:col-span-2 flex flex-col gap-1">
+              <p className="text-slate-600 dark:text-white/60 font-semibold">Customer details</p>
+              <p className="font-extrabold text-slate-900 dark:text-white break-words">
+                {selectedCustomerName}
+              </p>
+              <p className="text-[11px] text-slate-700 dark:text-white/80 break-all">
+                Contact: {selectedCustomerContact} · UID: <span className="font-mono">{selected.customerId}</span>
+              </p>
+            </div>
+            <div className="rounded-[20px] bg-white/35 dark:bg-white/6 border border-white/30 dark:border-white/12 p-3 sm:col-span-2 flex flex-col gap-1.5">
+              <p className="text-slate-600 dark:text-white/60 font-semibold">Verification history</p>
+              <div className="flex flex-wrap justify-between gap-2">
+                <span className="text-slate-600 dark:text-white/70">Submitted</span>
+                <span className="font-bold text-slate-900 dark:text-white tabular-nums">
+                  {formatActivityDateTime(selected.submittedAt || selected.paidAt)}
+                </span>
+              </div>
+              <div className="flex flex-wrap justify-between gap-2">
+                <span className="text-slate-600 dark:text-white/70">Reviewed</span>
+                <span className="font-bold text-slate-900 dark:text-white tabular-nums">
+                  {selected.verifiedByAdminAt
+                    ? new Date(selected.verifiedByAdminAt).toLocaleString('en-IN')
+                    : selected.reviewedAt
+                    ? formatActivityDateTime(selected.reviewedAt)
+                    : 'Awaiting Admin review'}
+                </span>
+              </div>
+              <div className="flex flex-wrap justify-between gap-2">
+                <span className="text-slate-600 dark:text-white/70">Status</span>
+                <span className="font-bold text-slate-900 dark:text-white">{payStatus.label}</span>
+              </div>
+              {selected.receiptId && (
+                <div className="flex flex-wrap justify-between gap-2">
+                  <span className="text-slate-600 dark:text-white/70">Receipt ID</span>
+                  <span className="font-mono font-bold text-slate-900 dark:text-white break-all">{selected.receiptId}</span>
+                </div>
+              )}
+              {selected.verificationNote && (
+                <p className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 bg-emerald-500/10 border border-emerald-400/30 rounded-xl px-2.5 py-1.5 break-words">
+                  Verification note: {selected.verificationNote}
+                </p>
+              )}
+              {selected.rejectionReason && (
+                <p className="text-[11px] font-semibold text-rose-800 dark:text-rose-200 bg-rose-500/10 border border-rose-400/30 rounded-xl px-2.5 py-1.5 break-words">
+                  Rejection reason: {selected.rejectionReason}
+                </p>
+              )}
             </div>
           </div>
         </div>
@@ -1476,10 +1745,10 @@ export const AdminPaymentsPage: React.FC<{
                 variant="success"
                 asyncState={actionState[selected.bookingId] || 'idle'}
                 successLabel="Approved!"
-                onClick={() => approvePayment(selected)}
+                onClick={() => openApproveVerification(selected)}
               >
                 <CheckCircle size={18} weight="bold" />
-                Approve
+                Verify &amp; Approve
               </GlassButton>
             </div>
             <div className="flex-1">
@@ -1497,8 +1766,72 @@ export const AdminPaymentsPage: React.FC<{
           </StickyActionBar>
         )}
 
+        <BottomSheet
+          open={Boolean(verifyTarget)}
+          onClose={() => {
+            setVerifyTarget(null);
+            setVerifyConfirmed(false);
+          }}
+          title="Independent Transaction Verification"
+        >
+          {verifyTarget && (
+            <div className="flex flex-col gap-3.5 text-xs">
+              <div className="rounded-[22px] bg-amber-500/15 border border-amber-400/40 p-3.5 text-amber-900 dark:text-amber-100 leading-relaxed">
+                <p className="font-extrabold">Verify in your bank / UPI app first</p>
+                <p className="mt-1">
+                  Never approve payments from uploaded screenshots alone. Confirm that{' '}
+                  <strong>{formatINR(verifyTarget.amount)}</strong> with UTR{' '}
+                  <strong className="font-mono">{verifyTarget.utrNumber || 'missing'}</strong> actually arrived in{' '}
+                  <strong className="font-mono">{verifyTarget.upiIdUsed || settings?.upiId || 'your UPI account'}</strong>.
+                </p>
+              </div>
+              <input
+                type="text"
+                maxLength={200}
+                value={verificationNote}
+                onChange={(e) => setVerificationNote(e.target.value)}
+                placeholder="Optional bank/statement ref note…"
+                className="h-11 rounded-2xl liquid-glass-lite px-3.5 text-xs text-slate-900 dark:text-white outline-none glass-focus"
+              />
+              <AnimatedCheckbox
+                checked={verifyConfirmed}
+                onChange={setVerifyConfirmed}
+                label={`I independently verified ₹${verifyTarget.amount} credit & UTR ${verifyTarget.utrNumber || ''} in bank/UPI records (not screenshot alone)`}
+              />
+              <GlassButton
+                fullWidth
+                variant="success"
+                disabled={!verifyConfirmed}
+                asyncState={actionState[verifyTarget.bookingId] || 'idle'}
+                onClick={() => approvePayment(verifyTarget, verificationNote)}
+              >
+                <CheckCircle size={18} weight="bold" />
+                Confirm PAID &amp; Unlock Booking
+              </GlassButton>
+            </div>
+          )}
+        </BottomSheet>
+
         <BottomSheet open={Boolean(rejectTarget)} onClose={() => setRejectTarget(null)} title="Reject payment proof">
           <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                'UTR not found in bank statement',
+                'Amount mismatch',
+                'Duplicate or reused UTR',
+                'Unclear or invalid screenshot',
+              ].map((preset) => (
+                <GlassButton
+                  key={preset}
+                  size="sm"
+                  variant="chip"
+                  selected={reason === preset}
+                  onClick={() => setReason(preset)}
+                >
+                  {preset}
+                </GlassButton>
+              ))}
+            </div>
             <textarea
               rows={3}
               value={reason}
@@ -1525,8 +1858,8 @@ export const AdminPaymentsPage: React.FC<{
   return (
     <div className="flex flex-col gap-4">
       <AdminTitleBar
-        title="Payments"
-        subtitle="Manual UPI payment proof verification & receipt ledger"
+        title="Payment Proofs"
+        subtitle="Review customer UTRs, payment screenshots & verification history"
         icon={<CurrencyInr size={22} weight="duotone" />}
         badge={payments.filter((p) => p.status === 'pending_verification').length}
       />
@@ -1537,6 +1870,7 @@ export const AdminPaymentsPage: React.FC<{
         onChange={setFilter}
         options={[
           { id: 'pending_verification', label: 'Pending', count: payments.filter((p) => p.status === 'pending_verification').length },
+          { id: 'history', label: 'History', count: payments.filter((p) => ['approved', 'rejected'].includes(p.status) || Boolean(p.refunded)).length },
           { id: 'approved', label: 'Approved', count: payments.filter((p) => p.status === 'approved' && !p.refunded).length },
           { id: 'rejected', label: 'Rejected', count: payments.filter((p) => p.status === 'rejected').length },
           { id: 'refunded', label: 'Refunded', count: payments.filter((p) => Boolean(p.refunded)).length },
@@ -1547,7 +1881,7 @@ export const AdminPaymentsPage: React.FC<{
       {loading ? (
         <AdminSkeletonList />
       ) : filtered.length === 0 ? (
-        <AdminEmptyState icon={<CurrencyInr size={30} weight="duotone" />} subtitle="Submitted manual UPI payments appear here." />
+        <AdminEmptyState icon={<CurrencyInr size={30} weight="duotone" />} subtitle="Submitted manual UPI payment proofs appear here." />
       ) : (
         <div className="flex flex-col gap-3">
           {filtered.map((p) => {
@@ -1565,19 +1899,22 @@ export const AdminPaymentsPage: React.FC<{
                   <button
                     type="button"
                     onClick={() => setSelectedId(p.bookingId)}
-                    className="min-w-0 flex-1 text-left cursor-pointer glass-focus rounded-xl"
+                    className="min-w-0 flex-1 text-left cursor-pointer glass-focus rounded-xl flex flex-col gap-1"
                   >
-                    <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
+                    <p className="font-extrabold text-sm text-slate-900 dark:text-white break-words">
                       {p.customerName} → {p.partnerName}
                     </p>
-                    <p className="text-xs text-slate-600 dark:text-white/70 tabular-nums truncate mt-0.5">
-                      <span className="font-dot font-bold text-slate-900 dark:text-white">{formatINR(p.amount)}</span> · UTR {p.utrNumber || 'Not entered'}
+                    <p className="text-xs text-slate-700 dark:text-white/80 tabular-nums break-all">
+                      <span className="font-dot font-bold text-slate-900 dark:text-white">{formatINR(p.amount)}</span> · UTR: <span className="font-mono font-bold">{p.utrNumber || 'Not entered'}</span>
                     </p>
-                    <p className="text-[11px] font-mono text-slate-500 dark:text-white/60 truncate mt-0.5">
-                      Booking {p.bookingId} · {formatActivityDateTime(p.submittedAt || p.paidAt)}
+                    <p className="text-[11px] font-mono text-slate-600 dark:text-white/70 break-all">
+                      Booking ID: {p.bookingId}
+                    </p>
+                    <p className="text-[11px] text-slate-600 dark:text-white/65">
+                      Submitted: {formatActivityDateTime(p.submittedAt || p.paidAt)}
                     </p>
                   </button>
-                  <div className="flex flex-col items-end gap-1.5 shrink-0">
+                  <div className="flex flex-col items-end gap-1.5 shrink-0 max-w-[42%]">
                     <StatusChip label={payStatus.shortBadge} tone={payStatus.tone} />
                     {(p.status === 'approved' || p.refunded) && (
                       <GlassButton size="sm" variant="secondary" onClick={() => downloadReceiptForPayment(p)}>
@@ -1586,6 +1923,21 @@ export const AdminPaymentsPage: React.FC<{
                       </GlassButton>
                     )}
                   </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <LiquidCopy value={p.bookingId} label="Copy ID" />
+                  {p.utrNumber && <LiquidCopy value={p.utrNumber} label="Copy UTR" />}
+                  {p.screenshotUrl && !isPdfProofUrl(p.screenshotUrl, p.screenshotMimeType) && (
+                    <GlassButton
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setZoomMedia({ src: p.screenshotUrl!, alt: `Payment Screenshot — ${p.customerName}` })}
+                    >
+                      <Eye size={14} weight="duotone" />
+                      Open screenshot
+                    </GlassButton>
+                  )}
                 </div>
 
                 {p.screenshotUrl && (
@@ -1598,41 +1950,124 @@ export const AdminPaymentsPage: React.FC<{
                   />
                 )}
 
-                {p.status === 'pending_verification' && (
-                  <div className="flex items-center gap-2 pt-1">
-                    <GlassButton
-                      size="sm"
-                      variant="success"
-                      asyncState={actionState[p.bookingId] || 'idle'}
-                      successLabel="Approved"
-                      onClick={() => approvePayment(p)}
-                    >
-                      <CheckCircle size={15} weight="bold" />
-                      Approve
-                    </GlassButton>
-                    <GlassButton
-                      size="sm"
-                      variant="danger"
-                      asyncState={actionState[`rej-${p.bookingId}`] || 'idle'}
-                      successLabel="Rejected"
-                      onClick={() => setRejectTarget(p)}
-                    >
-                      <XCircle size={15} weight="bold" />
-                      Reject
-                    </GlassButton>
-                    <GlassButton size="sm" variant="secondary" onClick={() => setSelectedId(p.bookingId)}>
-                      Details
-                    </GlassButton>
+                {p.status !== 'pending_verification' && (p.verificationNote || p.rejectionReason || p.verifiedByAdminAt || p.reviewedAt) && (
+                  <div className="rounded-2xl bg-white/30 dark:bg-white/6 border border-white/20 px-3 py-2 text-[11px] text-slate-700 dark:text-white/80 flex flex-col gap-0.5">
+                    <span className="font-bold">
+                      {p.status === 'approved' ? 'Verified' : p.status === 'rejected' ? 'Rejected' : 'Updated'}:{' '}
+                      {p.verifiedByAdminAt
+                        ? new Date(p.verifiedByAdminAt).toLocaleString('en-IN')
+                        : formatActivityDateTime(p.reviewedAt || p.submittedAt)}
+                    </span>
+                    {(p.rejectionReason || p.verificationNote) && (
+                      <span className="break-words">{p.rejectionReason || p.verificationNote}</span>
+                    )}
                   </div>
                 )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {p.status === 'pending_verification' && (
+                    <>
+                      <GlassButton
+                        size="sm"
+                        variant="success"
+                        asyncState={actionState[p.bookingId] || 'idle'}
+                        successLabel="Approved"
+                        onClick={() => openApproveVerification(p)}
+                      >
+                        <CheckCircle size={15} weight="bold" />
+                        Verify &amp; Approve
+                      </GlassButton>
+                      <GlassButton
+                        size="sm"
+                        variant="danger"
+                        asyncState={actionState[`rej-${p.bookingId}`] || 'idle'}
+                        successLabel="Rejected"
+                        onClick={() => {
+                          setReason('');
+                          setRejectTarget(p);
+                        }}
+                      >
+                        <XCircle size={15} weight="bold" />
+                        Reject
+                      </GlassButton>
+                    </>
+                  )}
+                  <GlassButton size="sm" variant="secondary" onClick={() => setSelectedId(p.bookingId)}>
+                    Customer &amp; History
+                  </GlassButton>
+                </div>
               </div>
             );
           })}
         </div>
       )}
 
+      <BottomSheet
+        open={Boolean(verifyTarget)}
+        onClose={() => {
+          setVerifyTarget(null);
+          setVerifyConfirmed(false);
+        }}
+        title="Independent Transaction Verification"
+      >
+        {verifyTarget && (
+          <div className="flex flex-col gap-3.5 text-xs">
+            <div className="rounded-[22px] bg-amber-500/15 border border-amber-400/40 p-3.5 text-amber-900 dark:text-amber-100 leading-relaxed">
+              <p className="font-extrabold">Verify in your bank / UPI app first</p>
+              <p className="mt-1">
+                Never approve payments from uploaded screenshots alone. Confirm that{' '}
+                <strong>{formatINR(verifyTarget.amount)}</strong> with UTR{' '}
+                <strong className="font-mono">{verifyTarget.utrNumber || 'missing'}</strong> actually arrived in{' '}
+                <strong className="font-mono">{verifyTarget.upiIdUsed || settings?.upiId || 'your UPI account'}</strong>.
+              </p>
+            </div>
+            <input
+              type="text"
+              maxLength={200}
+              value={verificationNote}
+              onChange={(e) => setVerificationNote(e.target.value)}
+              placeholder="Optional bank/statement ref note…"
+              className="h-11 rounded-2xl liquid-glass-lite px-3.5 text-xs text-slate-900 dark:text-white outline-none glass-focus"
+            />
+            <AnimatedCheckbox
+              checked={verifyConfirmed}
+              onChange={setVerifyConfirmed}
+              label={`I independently verified ₹${verifyTarget.amount} credit & UTR ${verifyTarget.utrNumber || ''} in bank/UPI records (not screenshot alone)`}
+            />
+            <GlassButton
+              fullWidth
+              variant="success"
+              disabled={!verifyConfirmed}
+              asyncState={actionState[verifyTarget.bookingId] || 'idle'}
+              onClick={() => approvePayment(verifyTarget, verificationNote)}
+            >
+              <CheckCircle size={18} weight="bold" />
+              Confirm PAID &amp; Unlock Booking
+            </GlassButton>
+          </div>
+        )}
+      </BottomSheet>
+
       <BottomSheet open={Boolean(rejectTarget)} onClose={() => setRejectTarget(null)} title="Reject payment proof">
         <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              'UTR not found in bank statement',
+              'Amount mismatch',
+              'Duplicate or reused UTR',
+              'Unclear or invalid screenshot',
+            ].map((preset) => (
+              <GlassButton
+                key={preset}
+                size="sm"
+                variant="chip"
+                selected={reason === preset}
+                onClick={() => setReason(preset)}
+              >
+                {preset}
+              </GlassButton>
+            ))}
+          </div>
           <textarea
             rows={3}
             value={reason}
@@ -1686,6 +2121,10 @@ export const AdminPayoutsPage: React.FC<{ showToast: (msg: string, tone?: 'info'
 
   const markPaid = async (p: PayoutRequest) => {
     if (busyId) return;
+    if (p.status !== 'pending') {
+      showToast('This payout request is already finalized.', 'info');
+      return;
+    }
     if (!checkedMap[p.id]) {
       showToast('Confirm UPI app name matches verified name first.', 'error');
       return;
@@ -1693,28 +2132,50 @@ export const AdminPayoutsPage: React.FC<{ showToast: (msg: string, tone?: 'info'
     setBusyId(p.id);
     setAsyncMap((m) => ({ ...m, [p.id]: 'loading' }));
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'payout_requests', p.id), {
-        status: 'paid',
-        utrNumber: (utrMap[p.id] || '').trim(),
-        updatedAt: serverTimestamp(),
+      const cleanUtr = (utrMap[p.id] || '').trim().slice(0, 40);
+      await runTransaction(db, async (tx) => {
+        const payoutRef = doc(db, 'payout_requests', p.id);
+        const walletRef = doc(db, 'wallets', p.partnerId);
+        const payoutSnap = await tx.get(payoutRef);
+        const walletSnap = await tx.get(walletRef);
+        if (!payoutSnap.exists()) {
+          throw new Error('Payout request record not found.');
+        }
+        const freshPayout = payoutSnap.data() as PayoutRequest;
+        if (freshPayout.status !== 'pending') {
+          throw new Error('Duplicate payout blocked: this withdrawal was already paid.');
+        }
+        const currentBalance = Number(walletSnap.data()?.availableBalance || 0);
+        if (currentBalance < freshPayout.amount) {
+          throw new Error('Insufficient partner wallet balance to release payout.');
+        }
+
+        tx.update(payoutRef, {
+          status: 'paid',
+          utrNumber: cleanUtr,
+          paidAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(
+          walletRef,
+          {
+            availableBalance: currentBalance - freshPayout.amount,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+        tx.set(doc(collection(db, 'notifications')), {
+          userId: freshPayout.partnerId,
+          title: 'Payout sent!',
+          body: `${formatINR(freshPayout.amount)} has been paid to ${freshPayout.upiId}.`,
+          type: 'payment',
+          targetScreen: 'partner_wallet',
+          targetId: p.id,
+          read: false,
+          createdAt: serverTimestamp(),
+        });
       });
-      batch.set(
-        doc(db, 'wallets', p.partnerId),
-        { availableBalance: increment(-p.amount), updatedAt: serverTimestamp() },
-        { merge: true }
-      );
-      batch.set(doc(collection(db, 'notifications')), {
-        userId: p.partnerId,
-        title: 'Payout sent!',
-        body: `${formatINR(p.amount)} has been paid to ${p.upiId}.`,
-        type: 'payment',
-        targetScreen: 'partner_wallet',
-        targetId: p.id,
-        read: false,
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit();
+
       setAsyncMap((m) => ({ ...m, [p.id]: 'success' }));
       showToast('Payout marked paid & partner notified!', 'success');
       setTimeout(() => setAsyncMap((m) => ({ ...m, [p.id]: 'idle' })), 1400);
@@ -1810,6 +2271,7 @@ export const AdminPayoutsPage: React.FC<{ showToast: (msg: string, tone?: 'info'
                           payeeName: p.upiHolderName || p.partnerName,
                           amount: p.amount,
                           note: `VeloPal payout ${p.id.slice(0, 8)}`,
+                          paymentProvider: 'manual_upi',
                         });
                         if (!built.ok || !built.link) {
                           showToast(built.error || 'Partner UPI ID is invalid.', 'error');
@@ -2886,10 +3348,9 @@ export const AdminNoShowsPage: React.FC<{
 };
 
 export const AdminSimpleListPage: React.FC<{
-  kind: 'bookings' | 'users' | 'sos_reports' | 'active_meets' | 'health' | 'errors';
+  kind: 'users' | 'sos_reports' | 'active_meets' | 'health' | 'errors';
   showToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }> = ({ kind, showToast }) => {
-  const [bookings, setBookings] = useState<Booking[]>([]);
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [sosAlerts, setSosAlerts] = useState<SosAlert[]>([]);
   const [reports, setReports] = useState<SafetyReport[]>([]);
@@ -2902,28 +3363,8 @@ export const AdminSimpleListPage: React.FC<{
   const [userActivityLogs, setUserActivityLogs] = useState<AdminProfileActivityEvent[]>([]);
   const [reapprovalReason, setReapprovalReason] = useState('');
   const [reapprovalBusy, setReapprovalBusy] = useState(false);
-
-  useEffect(() => {
-    if (!inspectUser) {
-      setUserActivityLogs([]);
-      return;
-    }
-    return onSnapshot(
-      query(collection(db, 'admin_profile_activity'), limit(100)),
-      (snap) => {
-        const logsForUser = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<AdminProfileActivityEvent, 'id'>) }))
-          .filter((ev) => ev.userId === inspectUser.uid)
-          .sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
-        setUserActivityLogs(logsForUser.slice(0, 12));
-      },
-      () => setUserActivityLogs([])
-    );
-  }, [inspectUser?.uid]);
-  const [inspectUser, setInspectUser] = useState<UserProfile | null>(null);
-  const [userActivityLogs, setUserActivityLogs] = useState<AdminProfileActivityEvent[]>([]);
-  const [reapprovalReason, setReapprovalReason] = useState('');
-  const [reapprovalBusy, setReapprovalBusy] = useState(false);
+  const [sosReplyDrafts, setSosReplyDrafts] = useState<Record<string, string>>({});
+  const [sosBusyId, setSosBusyId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!inspectUser) {
@@ -2947,12 +3388,6 @@ export const AdminSimpleListPage: React.FC<{
     setLoading(true);
     setSearch('');
     setFilter('all');
-    if (kind === 'bookings') {
-      return onSnapshot(query(collection(db, 'bookings'), limit(40)), (s) => {
-        setBookings(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Booking, 'id'>) })));
-        setLoading(false);
-      }, () => setLoading(false));
-    }
     if (kind === 'users') {
       return onSnapshot(query(collection(db, 'users'), limit(40)), (s) => {
         setUsers(s.docs.map((d) => d.data() as UserProfile));
@@ -2982,129 +3417,6 @@ export const AdminSimpleListPage: React.FC<{
       }, () => setLoading(false));
     }
   }, [kind]);
-
-  if (kind === 'bookings') {
-    const q = search.trim().toLowerCase();
-    const list = bookings.filter((b) => {
-      if (filter !== 'all' && b.status !== filter) return false;
-      if (!q) return true;
-      return `${b.customerName} ${b.partnerName} ${b.city} ${b.date}`.toLowerCase().includes(q);
-    });
-    return (
-      <div className="flex flex-col gap-4">
-        <AdminTitleBar title="Bookings" subtitle="All outing bookings across Tamil Nadu" icon={<CalendarCheck size={22} weight="duotone" />} badge={bookings.length} />
-        <AdminSearchPill value={search} onChange={setSearch} placeholder="Search customer, partner, or city…" resultCount={list.length} />
-        <GlassFilterPills
-          layoutId="admin-bookings-filter"
-          value={filter}
-          onChange={setFilter}
-          options={[
-            { id: 'all', label: 'All', count: bookings.length },
-            { id: 'confirmed', label: 'Confirmed', count: bookings.filter((b) => b.status === 'confirmed').length },
-            { id: 'payment_pending_verification', label: 'Pending', count: bookings.filter((b) => b.status === 'payment_pending_verification').length },
-            { id: 'completed', label: 'Completed', count: bookings.filter((b) => b.status === 'completed').length },
-            { id: 'cancelled', label: 'Cancelled', count: bookings.filter((b) => b.status === 'cancelled').length },
-          ]}
-        />
-        {loading ? (
-          <AdminSkeletonList />
-        ) : list.length === 0 ? (
-          <AdminEmptyState icon={<CalendarCheck size={30} weight="duotone" />} subtitle="Platform bookings will list here." />
-        ) : (
-          <div className="flex flex-col gap-2.5">
-            {list.map((b) => {
-              const payDisp = getPaymentStatusDisplay(b);
-              const canReceipt = ['confirmed', 'completed'].includes(b.status) || Boolean(b.receiptId);
-              return (
-                <div key={b.id} className="liquid-glass-lite admin-rim rounded-[26px] p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-                  <div className="min-w-0 flex-1">
-                    <p className="font-extrabold text-sm text-slate-900 dark:text-white truncate">{b.customerName} → {b.partnerName}</p>
-                    <p className="text-slate-600 dark:text-white/70 truncate mt-0.5 tabular-nums">
-                      {b.date} · {b.city} · {formatINR(b.amount)} · {payDisp.shortBadge}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {canReceipt && (
-                      <GlassButton
-                        size="sm"
-                        variant="secondary"
-                        onClick={async () => {
-                          try {
-                            const paySnap = await getDoc(doc(db, 'payments', b.id));
-                            const pay = paySnap.exists() ? (paySnap.data() as PaymentRecord) : null;
-                            const receipt = buildReceiptFromBooking(b, pay, b.status === 'cancelled' || pay?.refunded ? 'REFUNDED' : 'PAID');
-                            downloadReceiptPdf(receipt);
-                            showToast(`Receipt ${receipt.receiptId} downloaded.`, 'success');
-                          } catch (err) {
-                            showToast(sanitizeErrorMessage(err), 'error');
-                          }
-                        }}
-                      >
-                        <DownloadSimple size={14} weight="bold" />
-                        Receipt
-                      </GlassButton>
-                    )}
-                    {b.status === 'confirmed' && (
-                      <GlassButton
-                        size="sm"
-                        variant="success"
-                        onClick={async () => {
-                          try {
-                            const batch = writeBatch(db);
-                            batch.update(doc(db, 'bookings', b.id), { status: 'completed', updatedAt: serverTimestamp() });
-                            batch.set(doc(collection(db, 'notifications')), {
-                              userId: b.customerId,
-                              title: 'Outing completed!',
-                              body: `Hope you enjoyed meeting ${b.partnerName}. Leave a rating in Bookings!`,
-                              type: 'booking',
-                              targetScreen: 'bookings',
-                              targetId: b.id,
-                              read: false,
-                              createdAt: serverTimestamp(),
-                            });
-                            batch.set(doc(collection(db, 'notifications')), {
-                              userId: b.partnerId,
-                              title: 'Outing marked completed',
-                              body: `Your outing with ${b.customerName} on ${b.date} is complete.`,
-                              type: 'booking',
-                              targetScreen: 'bookings',
-                              targetId: b.id,
-                              read: false,
-                              createdAt: serverTimestamp(),
-                            });
-                            await batch.commit();
-                            void emitBookingSystemMessage({
-                              bookingId: b.id,
-                              senderId: auth.currentUser?.uid || b.customerId,
-                              systemKey: 'booking_completed',
-                              customText: `Outing with ${b.partnerName} is complete. Leave a review anytime!`,
-                            });
-                            await releaseBookingSlots(db, {
-                              bookingId: b.id,
-                              partnerId: b.partnerId,
-                              date: b.date,
-                              startTime: b.startTime,
-                              durationHours: b.durationHours,
-                            });
-                            showToast('Booking marked completed & both users notified!', 'success');
-                          } catch (err) {
-                            showToast(sanitizeErrorMessage(err), 'error');
-                          }
-                        }}
-                      >
-                        Mark completed
-                      </GlassButton>
-                    )}
-                    <StatusChip label={b.status} tone={mapStatusToTone(b.status)} />
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    );
-  }
 
   if (kind === 'users') {
     const q = search.trim().toLowerCase();
@@ -3350,9 +3662,6 @@ export const AdminSimpleListPage: React.FC<{
       </div>
     );
   }
-
-  const [sosReplyDrafts, setSosReplyDrafts] = useState<Record<string, string>>({});
-  const [sosBusyId, setSosBusyId] = useState<string | null>(null);
 
   if (kind === 'sos_reports') {
     const q = search.trim().toLowerCase();
@@ -3652,8 +3961,11 @@ export const AdminSelfCheckPage: React.FC<{
   settings: AppSettings;
   adminUid?: string;
   adminEmail?: string;
+  alarmModeOn?: boolean;
+  wakeLockActive?: boolean;
+  onEnableAlerts?: () => void | Promise<void>;
   showToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
-}> = ({ settings, adminUid, adminEmail, showToast }) => {
+}> = ({ settings, adminUid, adminEmail, alarmModeOn = false, wakeLockActive = false, onEnableAlerts, showToast }) => {
   const [checks, setChecks] = useState<SelfCheckResult[]>([]);
   const [running, setRunning] = useState(false);
   const [filter, setFilter] = useState<'all' | 'pass' | 'fix'>('all');
@@ -3661,6 +3973,7 @@ export const AdminSelfCheckPage: React.FC<{
   const [emailTesting, setEmailTesting] = useState(false);
   const [emailTestResult, setEmailTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [pushTesting, setPushTesting] = useState(false);
+  const [sosPushTesting, setSosPushTesting] = useState(false);
   const [sampleQr, setSampleQr] = useState('');
 
   const runChecks = async () => {
@@ -3862,6 +4175,7 @@ export const AdminSelfCheckPage: React.FC<{
       upiId: settings.upiId,
       payeeName: settings.payeeName || 'VeloPal',
       merchantCode: settings.merchantCode,
+      paymentProvider: settings.paymentProvider || 'manual_upi',
       receiverVpaStatus: settings.receiverVpaStatus,
       vpaLastError: settings.vpaLastError,
       amount: 1,
@@ -3874,7 +4188,7 @@ export const AdminSelfCheckPage: React.FC<{
       label: 'UPI deep link (2-decimal) & QR generation',
       ok: upiRes.ok && hasTwoDecimals,
       note: upiRes.ok && hasTwoDecimals ? 'Valid link (am=1.00) & QR rendered' : upiRes.error || 'Receiver UPI configuration incomplete',
-      fixHint: upiRes.ok ? undefined : 'Set and verify a live merchant UPI VPA in Admin → Settings.',
+      fixHint: upiRes.ok ? undefined : 'Set and verify your receiver UPI ID in Admin → Settings.',
     });
 
     // 11. OpenStreetMap tile reachability probe
@@ -3961,7 +4275,52 @@ export const AdminSelfCheckPage: React.FC<{
       label: 'Notification audio unlocked',
       ok: audioReady,
       note: audioReady ? 'Web Audio API ready for cute sounds & SOS siren' : 'Waiting for first tap/gesture',
-      fixHint: audioReady ? undefined : 'Tap "Send test push to me" or anywhere on the page to unlock audio.',
+      fixHint: audioReady ? undefined : 'Tap "Send test SOS push to me" or anywhere on the page to unlock audio.',
+    });
+
+    const wakeLockSupported = typeof navigator !== 'undefined' && 'wakeLock' in navigator;
+    results.push({
+      group: 'Push & Audio',
+      label: 'Wake Lock active / ready',
+      ok: Boolean(wakeLockActive) || (alarmModeOn && wakeLockSupported),
+      note: wakeLockActive
+        ? 'Wake Lock active — screen stays awake while tab is open'
+        : wakeLockSupported
+        ? 'Ready (turn on "Alarm mode on" on Admin Panel to keep screen awake)'
+        : 'Browser lacks Screen Wake Lock API',
+      fixHint: wakeLockActive ? undefined : 'Enable "Alarm mode on" on Admin Panel while monitoring live emergencies.',
+    });
+
+    // 14. Floating SOS strict contextual visibility audit
+    const sosEl =
+      typeof document !== 'undefined'
+        ? (document.querySelector('[data-testid="floating-sos-button"]') as HTMLElement | null)
+        : null;
+    const homeOk = shouldShowFloatingSos({ activeTab: 'home', subPage: null, modalKind: 'none' });
+    const activeOk = shouldShowFloatingSos({ activeTab: 'bookings', subPage: 'live_tracking', modalKind: 'none' });
+    const suppressedOk =
+      !shouldShowFloatingSos({ activeTab: 'home', subPage: null, modalKind: 'partner_profile' }) &&
+      !shouldShowFloatingSos({ activeTab: 'home', subPage: null, modalKind: 'booking_form' }) &&
+      !shouldShowFloatingSos({ activeTab: 'home', subPage: null, modalKind: 'payment' }) &&
+      !shouldShowFloatingSos({ activeTab: 'home', subPage: null, modalKind: 'confirmation' }) &&
+      !shouldShowFloatingSos({ activeTab: 'search', subPage: null, modalKind: 'none' }) &&
+      !sosEl;
+    const sosAudit = auditFloatingSosCoverage(
+      [...(homeOk ? ['Home'] : []), ...(activeOk ? ['ActiveBooking'] : [])],
+      !suppressedOk
+    );
+    results.push({
+      group: 'Safety & SOS',
+      label: 'Floating SOS visible only on Home & Active Booking (hidden on Search, Profile & booking popups)',
+      ok: sosAudit.ok,
+      note: sosAudit.ok
+        ? `Strict visibility active (${sosAudit.covered.join(' + ')}); hidden on Admin, Search & modals`
+        : !suppressedOk
+        ? 'Floating SOS appeared unexpectedly on a suppressed screen or popup'
+        : `Missing floating SOS on: ${sosAudit.missing.join(', ')}`,
+      fixHint: sosAudit.ok
+        ? undefined
+        : 'Route Floating SOS visibility strictly through shouldShowFloatingSos in App.tsx.',
     });
 
     setChecks(results);
@@ -4031,6 +4390,44 @@ export const AdminSelfCheckPage: React.FC<{
             >
               Send test push to me
             </GlassButton>
+            <GlassButton
+              size="sm"
+              variant="danger"
+              data-testid="test-sos-push-btn"
+              asyncState={sosPushTesting ? 'loading' : 'idle'}
+              onClick={async () => {
+                if (!adminUid) return;
+                setSosPushTesting(true);
+                try {
+                  await unlockAudio();
+                  await onEnableAlerts?.();
+                  playSosSiren(2000, false);
+                  await showSystemNotification(
+                    'SOS EMERGENCY',
+                    'Self-check test SOS push — tap to open SOS overlay.',
+                    {
+                      tag: 'vp-sos-selfcheck',
+                      isSos: true,
+                      targetScreen: 'admin_sos_reports',
+                      targetId: 'selfcheck',
+                    }
+                  );
+                  await createAppNotification({
+                    userId: adminUid,
+                    event: 'sos_alert',
+                    targetId: 'selfcheck',
+                    customTitle: 'SOS EMERGENCY',
+                    customBody: 'Self-check test SOS push — high-priority alert verified.',
+                  });
+                  showToast('Test SOS push & emergency siren triggered!', 'success');
+                  void runChecks();
+                } finally {
+                  setSosPushTesting(false);
+                }
+              }}
+            >
+              Send test SOS push to me
+            </GlassButton>
           </div>
         }
       />
@@ -4048,6 +4445,24 @@ export const AdminSelfCheckPage: React.FC<{
             <RollingNumber value={failCount} />
           </p>
         </div>
+      </div>
+
+      <div
+        data-testid="honest-browser-alarm-notice"
+        className="liquid-glass-lite admin-rim rounded-[26px] p-4 border border-amber-400/45 bg-amber-400/12 text-xs flex flex-col gap-1.5"
+      >
+        <p className="font-extrabold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+          <WarningCircle size={17} weight="duotone" className="shrink-0" />
+          Honest Browser &amp; Device Alarm Notice
+        </p>
+        <p className="text-slate-700 dark:text-white/85 leading-relaxed font-semibold">
+          {HONEST_BROWSER_ALARM_NOTICE}
+        </p>
+        {detectIsIOS() && (
+          <p className="text-slate-700 dark:text-white/80 leading-relaxed">
+            {IOS_PUSH_SOUND_NOTICE}
+          </p>
+        )}
       </div>
 
       {emailTestResult && (
@@ -4483,6 +4898,7 @@ export const AdminSettingsPage: React.FC<{
   const [upiId, setUpiId] = useState(settings.upiId || '');
   const [payeeName, setPayeeName] = useState(settings.payeeName || 'VeloPal');
   const [merchantCode, setMerchantCode] = useState(settings.merchantCode || '');
+  const [paymentProvider, setPaymentProvider] = useState<PaymentProviderId>(settings.paymentProvider || 'manual_upi');
   const [vpaStatus, setVpaStatus] = useState<ReceiverVpaStatus>(settings.receiverVpaStatus || 'unconfigured');
   const [vpaLastError, setVpaLastError] = useState(settings.vpaLastError || '');
   const [verifyingVpa, setVerifyingVpa] = useState(false);
@@ -4505,6 +4921,7 @@ export const AdminSettingsPage: React.FC<{
     setUpiId(settings.upiId || '');
     setPayeeName(settings.payeeName || 'VeloPal');
     setMerchantCode(settings.merchantCode || '');
+    setPaymentProvider(settings.paymentProvider || 'manual_upi');
     setVpaStatus(settings.receiverVpaStatus || (settings.upiId ? 'format_valid_unverified' : 'unconfigured'));
     setVpaLastError(settings.vpaLastError || '');
     setMinRate(settings.minRate);
@@ -4518,6 +4935,7 @@ export const AdminSettingsPage: React.FC<{
     settings.upiId,
     settings.payeeName,
     settings.merchantCode,
+    settings.paymentProvider,
     settings.receiverVpaStatus,
     settings.vpaLastError,
     settings.minRate,
@@ -4530,16 +4948,23 @@ export const AdminSettingsPage: React.FC<{
     dirty,
   ]);
 
+  const providerConfig = getPaymentProviderConfig(paymentProvider);
+
   const upiValidation = useMemo(() => {
     const clean = upiId.trim();
     if (!clean) {
-      return { ok: false as const, error: 'Enter your official merchant UPI ID (expected name@bank).' };
+      return {
+        ok: false as const,
+        error: providerConfig.requiresMerchantUpi
+          ? 'Enter your official merchant UPI ID (expected name@bank).'
+          : 'Enter your Admin-configured UPI ID (expected name@bank).',
+      };
     }
     if (isMissingOrPlaceholder(clean)) {
-      return { ok: false as const, error: 'Placeholder UPI IDs cannot be saved. Enter your real merchant UPI ID.' };
+      return { ok: false as const, error: 'Placeholder UPI IDs cannot be saved. Enter your real UPI ID.' };
     }
-    return validateReceiverVpaDetailed(clean, { merchantCode });
-  }, [upiId, merchantCode]);
+    return validateReceiverVpaDetailed(clean, { merchantCode, paymentProvider });
+  }, [upiId, merchantCode, paymentProvider, providerConfig.requiresMerchantUpi]);
 
   const mccValidation = useMemo(() => validateMerchantCode(merchantCode), [merchantCode]);
 
@@ -4553,10 +4978,14 @@ export const AdminSettingsPage: React.FC<{
       showToast(mccValidation.error || 'Merchant Category Code must be 4 digits.', 'error');
       return;
     }
+    if (providerConfig.requiresMerchantCode && !mccValidation.normalized) {
+      showToast('Strict Merchant UPI Gateway requires a 4-digit Merchant Category Code (mc).', 'error');
+      return;
+    }
     setVerifyingVpa(true);
     try {
       const token = auth.currentUser ? await auth.currentUser.getIdToken() : undefined;
-      const result = await validateReceiverVpaViaApi(clean, mccValidation.normalized, token);
+      const result = await validateReceiverVpaViaApi(clean, mccValidation.normalized, token, paymentProvider);
       setVpaStatus(result.status);
       setVpaLastError(result.ok ? '' : result.message || '');
       if (result.ok) {
@@ -4564,10 +4993,10 @@ export const AdminSettingsPage: React.FC<{
           result.status === 'verified_merchant'
             ? `Receiver VPA verified: ${result.vpa}`
             : `VPA checked (${result.vpa}): ${result.message}`,
-          result.status === 'verified_merchant' ? 'success' : 'info'
+          result.status === 'verified_merchant' || paymentProvider === 'manual_upi' ? 'success' : 'info'
         );
       } else {
-        showToast(result.message || 'Receiver VPA is unsupported.', 'error');
+        showToast(result.message || 'Receiver VPA is unsupported for this payment provider.', 'error');
       }
     } finally {
       setVerifyingVpa(false);
@@ -4584,7 +5013,7 @@ export const AdminSettingsPage: React.FC<{
           upiId: '',
           merchantCode: '',
           receiverVpaStatus: 'unconfigured',
-          vpaLastError: 'Receiver UPI ID cleared by Admin. Configure a verified merchant VPA before accepting UPI payments.',
+          vpaLastError: 'Receiver UPI ID cleared by Admin. Configure a valid UPI ID before accepting UPI payments.',
           vpaVerifiedAt: '',
           updatedAt: serverTimestamp(),
         },
@@ -4596,7 +5025,7 @@ export const AdminSettingsPage: React.FC<{
       setVpaLastError('');
       setDirty(false);
       setConfirmed(false);
-      showToast('Old receiver UPI ID cleared. Payments disabled until a verified VPA is saved.', 'info');
+      showToast('Old receiver UPI ID cleared. Payments paused until a new UPI ID is saved.', 'info');
     } catch (err) {
       showToast(sanitizeErrorMessage(err), 'error');
     } finally {
@@ -4613,20 +5042,28 @@ export const AdminSettingsPage: React.FC<{
     const cleanUpi = upiId.trim();
     const cleanPayee = (payeeName || '').trim().slice(0, 60) || 'VeloPal';
     if (isMissingOrPlaceholder(cleanUpi)) {
-      showToast('Enter a real, non-placeholder merchant UPI ID (expected name@bank).', 'error');
+      showToast('Enter a real, non-placeholder UPI ID (expected name@bank).', 'error');
       return;
     }
     if (!mccValidation.ok) {
       showToast(mccValidation.error || 'Merchant Category Code must be 4 digits.', 'error');
       return;
     }
-    const check = validateReceiverVpaDetailed(cleanUpi, { merchantCode: mccValidation.normalized });
+    const check = validateReceiverVpaDetailed(cleanUpi, {
+      merchantCode: mccValidation.normalized,
+      paymentProvider,
+    });
     if (!check.ok) {
       showToast(check.error || 'Receiver VPA format is invalid.', 'error');
       return;
     }
     const token = await auth.currentUser.getIdToken();
-    const serverCheck = await validateReceiverVpaViaApi(check.normalized, mccValidation.normalized, token);
+    const serverCheck = await validateReceiverVpaViaApi(
+      check.normalized,
+      mccValidation.normalized,
+      token,
+      paymentProvider
+    );
     if (!serverCheck.ok) {
       setVpaStatus('unsupported');
       setVpaLastError(serverCheck.message || 'Receiver VPA not supported.');
@@ -4667,6 +5104,7 @@ export const AdminSettingsPage: React.FC<{
         upiId: check.normalized,
         payeeName: cleanPayee,
         merchantCode: mccValidation.normalized,
+        paymentProvider,
         receiverVpaStatus: serverCheck.status,
         vpaVerifiedAt: verifiedAtIso,
         vpaLastError: check.advisory || '',
@@ -4695,7 +5133,7 @@ export const AdminSettingsPage: React.FC<{
       setDirty(false);
       setConfirmed(false);
       setSaveState('success');
-      showToast('Merchant receiver VPA & platform fee settings saved!', 'success');
+      showToast('UPI payment workflow & platform fee settings saved!', 'success');
       setTimeout(() => setSaveState('idle'), 1500);
     } catch (err) {
       setSaveState('error');
@@ -4875,7 +5313,7 @@ export const AdminSettingsPage: React.FC<{
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
             <Sparkle size={18} weight="duotone" className="text-indigo-600 dark:text-cyan-300" />
-            <h3 className="font-extrabold text-sm text-slate-900 dark:text-white">Receiver VPA &amp; rate settings</h3>
+            <h3 className="font-extrabold text-sm text-slate-900 dark:text-white">Payment provider, UPI &amp; rate settings</h3>
           </div>
           <StatusChip
             label={vpaStatus.replace(/_/g, ' ')}
@@ -4883,8 +5321,38 @@ export const AdminSettingsPage: React.FC<{
           />
         </div>
 
+        <div className="flex flex-col gap-2">
+          <span className="text-xs font-bold text-slate-700 dark:text-white/80">UPI Payment Provider Mode</span>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {(['manual_upi', 'merchant_upi_gateway'] as const).map((pid) => {
+              const cfg = PAYMENT_PROVIDERS[pid];
+              const active = paymentProvider === pid;
+              return (
+                <button
+                  key={pid}
+                  type="button"
+                  onClick={() => {
+                    setPaymentProvider(pid);
+                    setDirty(true);
+                  }}
+                  className={`rounded-2xl p-3 text-left border transition-all cursor-pointer glass-focus ${
+                    active
+                      ? 'bg-indigo-500/20 border-cyan-400/70 text-slate-900 dark:text-white shadow-sm'
+                      : 'bg-white/35 dark:bg-white/6 border-white/35 dark:border-white/15 text-slate-700 dark:text-white/80'
+                  }`}
+                >
+                  <p className="font-extrabold text-xs">{cfg.label}</p>
+                  <p className="text-[11px] opacity-80 mt-0.5 leading-snug">{cfg.description}</p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         <label className="flex flex-col gap-1 text-xs font-bold text-slate-700 dark:text-white/80">
-          Official Merchant Receiver UPI ID (VPA)
+          {providerConfig.requiresMerchantUpi
+            ? 'Official Merchant Receiver UPI ID (VPA)'
+            : 'Admin-Configured Receiver UPI ID (VPA)'}
           <input
             type="text"
             autoCapitalize="none"
@@ -4896,7 +5364,7 @@ export const AdminSettingsPage: React.FC<{
               setDirty(true);
               setConfirmed(false);
             }}
-            placeholder="merchant@okicici"
+            placeholder={providerConfig.requiresMerchantUpi ? 'merchant@okicici' : 'yourname@okaxis'}
             className={`h-12 rounded-2xl bg-white/45 dark:bg-white/10 border px-4 text-sm font-semibold text-slate-900 dark:text-white outline-none glass-focus ${
               upiId.trim() && !upiValidation.ok
                 ? 'border-rose-400/70 dark:border-rose-400/70'
@@ -4910,12 +5378,18 @@ export const AdminSettingsPage: React.FC<{
           )}
           {upiValidation.ok && (
             <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 mt-0.5">
-              Valid VPA format ({upiValidation.normalized}). Booking IDs are attached separately as an alphanumeric transaction reference (`tr`).
+              Valid UPI ID ({upiValidation.normalized}). Booking IDs are attached separately as an alphanumeric transaction reference (`tr`).
             </span>
           )}
-          {upiValidation.ok && upiValidation.likelyConsumerP2p && (
-            <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-200 bg-amber-400/15 border border-amber-400/35 rounded-2xl px-3 py-2 mt-1">
-              Consumer handle detected (`@{upiValidation.handle}`). Google Pay / PhonePe may reject intent links on personal VPAs with &ldquo;Payment not supported from this receiver VPA&rdquo; unless your receiver account is enabled as a Verified Merchant VPA with a 4-digit MCC.
+          {upiValidation.ok && upiValidation.advisory && (
+            <span
+              className={`text-[11px] font-semibold rounded-2xl px-3 py-2 mt-1 border ${
+                providerConfig.supportsManualUpi
+                  ? 'text-cyan-900 dark:text-cyan-100 bg-cyan-400/15 border-cyan-400/35'
+                  : 'text-amber-800 dark:text-amber-200 bg-amber-400/15 border-amber-400/35'
+              }`}
+            >
+              {upiValidation.advisory}
             </span>
           )}
           {vpaLastError && vpaStatus === 'unsupported' && (
@@ -4927,7 +5401,7 @@ export const AdminSettingsPage: React.FC<{
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label className="flex flex-col gap-1 text-xs font-bold text-slate-700 dark:text-white/80">
-            Merchant Display Name (`pn`)
+            Display Payee Name (`pn`)
             <input
               type="text"
               maxLength={60}
@@ -4942,7 +5416,9 @@ export const AdminSettingsPage: React.FC<{
           </label>
 
           <label className="flex flex-col gap-1 text-xs font-bold text-slate-700 dark:text-white/80">
-            Merchant Category Code (`mc`, optional 4 digits)
+            {providerConfig.requiresMerchantCode
+              ? 'Merchant Category Code (mc, required 4 digits)'
+              : 'Merchant Category Code (mc, optional 4 digits)'}
             <input
               type="text"
               inputMode="numeric"
@@ -4954,7 +5430,9 @@ export const AdminSettingsPage: React.FC<{
               }}
               placeholder="e.g. 5999 or 7299"
               className={`h-12 rounded-2xl bg-white/45 dark:bg-white/10 border px-4 text-sm font-semibold text-slate-900 dark:text-white outline-none glass-focus ${
-                !mccValidation.ok ? 'border-rose-400/70' : 'border-white/45 dark:border-white/20'
+                !mccValidation.ok || (providerConfig.requiresMerchantCode && !mccValidation.normalized)
+                  ? 'border-rose-400/70'
+                  : 'border-white/45 dark:border-white/20'
               }`}
             />
             {!mccValidation.ok && (

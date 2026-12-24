@@ -493,6 +493,53 @@ export async function sendSosEmail(params: {
   }
 }
 
+const sentSosEscalationEmailIds = new Set<string>();
+
+/**
+ * Sends a second EmailJS escalation alert when an SOS stays unacknowledged past 60s.
+ */
+export async function sendSosEscalationEmail(params: {
+  alertId: string;
+  userName: string;
+  role: string;
+  mapLink: string;
+  bookingSummary?: string;
+  elapsedSeconds: number;
+}): Promise<{ sent: boolean; skipped?: boolean; error?: string }> {
+  if (!isEmailJsConfigured()) {
+    return { sent: false, skipped: true, error: 'EmailJS keys not configured.' };
+  }
+  if (!params.alertId || sentSosEscalationEmailIds.has(params.alertId)) {
+    return { sent: false, skipped: true };
+  }
+  sentSosEscalationEmailIds.add(params.alertId);
+  try {
+    await withTimeout(
+      emailjs.send(
+        ENV_CONFIG.EMAILJS_SERVICE_ID,
+        ENV_CONFIG.EMAILJS_TEMPLATE_ID,
+        {
+          alert_type: `SOS ESCALATION (${params.elapsedSeconds}s UNACKNOWLEDGED)`,
+          user_name: params.userName,
+          user_role: params.role,
+          map_link: params.mapLink,
+          booking_info:
+            params.bookingSummary ||
+            `Unacknowledged for ${params.elapsedSeconds}s — Immediate Admin response required.`,
+          timestamp: new Date().toISOString(),
+        },
+        { publicKey: ENV_CONFIG.EMAILJS_PUBLIC_KEY }
+      ),
+      8000,
+      'EmailJS SOS escalation'
+    );
+    return { sent: true };
+  } catch (err) {
+    sentSosEscalationEmailIds.delete(params.alertId);
+    return { sent: false, error: sanitizeErrorMessage(err) };
+  }
+}
+
 export async function sendSosBackupEmail(params: {
   alertId?: string;
   userName: string;

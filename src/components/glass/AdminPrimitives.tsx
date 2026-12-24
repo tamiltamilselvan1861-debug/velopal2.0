@@ -80,7 +80,7 @@ export const StatusChip: React.FC<{
   };
   return (
     <span
-      className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold whitespace-nowrap shrink-0 capitalize ${styles[tone]}`}
+      className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold whitespace-nowrap max-w-full truncate shrink-0 capitalize ${styles[tone]}`}
     >
       {label.replace(/_/g, ' ')}
     </span>
@@ -720,8 +720,8 @@ export const TiltGlassTile: React.FC<{
 export const StickyActionBar: React.FC<{
   children: React.ReactNode;
 }> = ({ children }) => (
-  <div className="sticky bottom-3 z-20 mt-2">
-    <div className="liquid-glass-strong admin-rim rounded-full p-2 flex items-center gap-2 shadow-[0_20px_48px_-14px_rgba(0,0,0,0.65)]">
+  <div data-sos-avoid="bottom-bar" className="sticky bottom-3 z-20 mt-2">
+    <div className="liquid-glass-strong admin-rim rounded-[26px] sm:rounded-full p-2 flex flex-wrap sm:flex-nowrap items-center gap-2 shadow-[0_20px_48px_-14px_rgba(0,0,0,0.65)]">
       {children}
     </div>
   </div>
@@ -757,36 +757,3 @@ export const AdminTitleBar: React.FC<{
     {action && <div className="flex flex-wrap items-center gap-2 shrink-0">{action}</div>}
   </div>
 );
-
-
-/* 14. Responsive iOS 26 Liquid Glass Admin section header */
-export const AdminTitleBar: React.FC<{
-  title: string;
-  subtitle: string;
-  icon?: React.ReactNode;
-  badge?: number;
-  action?: React.ReactNode;
-}> = ({ title, subtitle, icon, badge, action }) => (
-  <div className="admin-glass-surface admin-rim rounded-[28px] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-    <div className="flex items-center gap-3 min-w-0">
-      <div className="w-11 h-11 rounded-[16px] bg-gradient-to-br from-indigo-500/30 to-cyan-400/25 border border-cyan-300/40 flex items-center justify-center text-indigo-800 dark:text-cyan-200 shrink-0 shadow-sm">
-        {icon || <Sparkle size={22} weight="duotone" />}
-      </div>
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2 flex-wrap">
-          <h2 className="text-base font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
-            {title}
-          </h2>
-          {typeof badge === 'number' && badge > 0 && (
-            <span className="min-w-[24px] h-5 px-2 rounded-full bg-cyan-300 text-slate-950 text-[10px] font-extrabold inline-flex items-center justify-center tabular-nums shrink-0">
-              <RollingNumber value={badge} />
-            </span>
-          )}
-        </div>
-        <p className="text-xs text-slate-600 dark:text-white/70 line-clamp-2 sm:truncate">{subtitle}</p>
-      </div>
-    </div>
-    {action && <div className="flex flex-wrap items-center gap-2 shrink-0">{action}</div>}
-  </div>
-);
-

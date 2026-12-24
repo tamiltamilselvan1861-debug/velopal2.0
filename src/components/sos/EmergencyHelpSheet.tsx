@@ -15,7 +15,7 @@ import {
   serverTimestamp,
   updateDoc,
 } from 'firebase/firestore';
-import { auth, db } from '../../lib/firebase';
+import { auth, db, sendSosEmail } from '../../lib/firebase';
 import { emitAdminEvent } from '../../lib/profileActivity';
 import type { Booking, SosAlert, UserMode, UserProfile } from '../../types';
 import { buildEmergencyConfirmationSummary, sanitizeErrorMessage } from '../../utils/logic';
@@ -116,6 +116,8 @@ export const EmergencyHelpSheet: React.FC<{
         phone: userProfile.phone || '',
         photoURL: userProfile.photoURL || '',
         verified: userProfile.partnerStatus === 'approved',
+        city: booking?.city || userProfile.city || '',
+        district: booking?.district || userProfile.district || '',
         ...(booking ? { bookingId: booking.id, bookingSummary: bookingSummaryText.slice(0, 240) } : {}),
         ...(cleanNote ? { emergencyNote: cleanNote } : {}),
         locationShared: Boolean(shareLocation && !locationDenied && lat !== null && lng !== null),
@@ -127,6 +129,7 @@ export const EmergencyHelpSheet: React.FC<{
         trail: lat !== null && lng !== null ? [{ lat, lng, ts: nowMs }] : [],
         locationDenied,
         lastLocationAt: nowMs,
+        createdAtMs: nowMs,
         status: 'active',
       };
 
@@ -134,6 +137,14 @@ export const EmergencyHelpSheet: React.FC<{
         ...alertPayload,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
+      });
+
+      void sendSosEmail({
+        alertId: ref.id,
+        userName: userProfile.displayName,
+        role: mode,
+        mapLink: `${window.location.origin}/?notif=admin_sos_reports&alertId=${encodeURIComponent(ref.id)}`,
+        bookingSummary: bookingSummaryText || undefined,
       });
 
       if (booking) {
